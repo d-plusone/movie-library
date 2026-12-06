@@ -21,6 +21,8 @@ Mac/Windows 対応の Tauri（Rust）製動画管理アプリケーション。R
 - 🧐 **拡張子チェック**: 拡張子と中身が一致しない / 内蔵プレーヤーで再生できないコンテナ（MPEG-TS など）を検出し、**無劣化リマックス**で MP4 へ一括変換
 - 🔍 **重複動画検出**: 部分ハッシュ照合による重複グループ表示とゴミ箱削除
 - 🏷️ **一括タグ操作**: 表示中動画へのクイック付与・マトリクス UI による一括編集
+- 🎬 **プレイリスト再生**: 選択した動画を並べ替えてそのまま再生
+- ⌘ **コマンドパレット**: `Cmd/Ctrl+K` で操作を検索して実行
 
 ### UI/UX 機能
 
@@ -41,13 +43,13 @@ Mac/Windows 対応の Tauri（Rust）製動画管理アプリケーション。R
 - **動画処理**: FFmpeg / FFprobe（バンドル済み。`scripts/prepare-tauri-binaries.mjs` が配置）
 - **テスト**: Vitest（TS）+ `cargo test`（Rust）
 - **内蔵プレーヤーの注意**: Tauri では macOS が WKWebView、Windows が WebView2 のため、Electron/Chromium と比べてコーデック対応が異なります（特に macOS では WebM/VP9 等が再生できない場合があります。その場合は外部プレーヤー連携または MP4 変換をご利用ください）
-- **サポート形式**: MP4, MOV, MKV, WebM など（再生は Chromium 対応形式に依存。MPEG-TS 等は拡張子チェックから変換可能）
+- **サポート形式**: MP4, MOV, MKV, WebM など（再生は WebView 対応形式に依存。MPEG-TS 等は拡張子チェックから変換可能）
 
 ### パフォーマンス最適化
 
 - **FFmpeg リソース制御**: サムネイル生成は FFmpeg 同時実行数を Windows 2 本、その他 4 本に制限（Windows は 2 スレッドも指定）
 - **スマートサムネイル生成**: バッチ処理で大量の動画もスムーズに処理
-- **クロスプラットフォームビルド**: macOS から Windows バイナリを正しく生成
+- **プラットフォーム別ビルド**: macOS 版は macOS 上、Windows 版は Windows 上でビルド（GitHub Actions で両方を自動生成）
 
 ## 🛡️ 開発規約・コーディング規約
 
@@ -116,7 +118,7 @@ xattr -rd com.apple.quarantine "/Applications/Movie Library.app"
 
 ```bash
 # リポジトリをクローン
-git clone https://github.com/iku/movie-library.git
+git clone https://github.com/d-plusone/movie-library.git
 cd movie-library
 
 # 依存関係をインストール（パッケージマネージャは pnpm）
@@ -143,7 +145,7 @@ pnpm dev
 - **検索**: 右上の検索バーに入力
 - **評価フィルタ**: 左サイドバーの星ボタン
 - **フォルダフィルタ**: 左サイドバーのフォルダリスト（サブフォルダ含む）
-- **ソート**: ヘッダーのソート選択（デフォルト: 作成日の新しい順）
+- **ソート**: 左サイドバーのソート選択（デフォルト: 作成日の新しい順）
 - **詳細表示**: 動画をクリック
 - **再生**: Enter キーまたは「再生」ボタン
 
@@ -157,7 +159,11 @@ pnpm dev
 
 - `↑↓←→`: 動画選択 (グリッド: 2 次元, リスト: 1 次元)
 - `Enter`: 選択した動画を再生
-- `Esc`: 詳細パネルを閉じる
+- `Space`: 選択した動画の詳細を開く
+- `Esc`: モーダル / 詳細パネルなどを優先順に閉じる
+- `Cmd/Ctrl+K`: コマンドパレット
+- `Cmd/Ctrl+O`: フォルダを追加
+- `Cmd/Ctrl+,`: 設定を開く
 
 ## 🛠️ 開発
 
@@ -234,6 +240,8 @@ movie-library/
 │   │   ├── duplicates.rs  # 重複検出・削除
 │   │   ├── remux.rs       # MP4 リマックス/高品質変換
 │   │   ├── watcher.rs     # フォルダ監視・NAS 再接続
+│   │   ├── ffmpeg.rs      # ffmpeg/ffprobe の解決とプロセス実行
+│   │   ├── local_file.rs  # local-file:// プロトコル（動画・画像配信）
 │   │   └── container.rs / playback.rs / media_parsers.rs / network_mount.rs
 │   ├── capabilities/      # Tauri パーミッション定義
 │   ├── resources/         # ffmpeg/ffprobe のステージング先（ビルド時に配置）
@@ -249,8 +257,8 @@ movie-library/
 GitHub での自動リリースが設定されています:
 
 ```bash
-# バージョンアップ
-npm version patch  # or minor, major
+# バージョンアップ（package.json / tauri.conf.json / Cargo.toml を同期し、コミット+タグを作成）
+pnpm run version:patch   # minor / major も同様
 
 # タグをプッシュ（自動ビルド開始）
 git push origin --tags
@@ -319,7 +327,7 @@ pnpm install
 ### TypeScript コンパイルエラー
 
 ```bash
-# 型エラーの確認（単一 tsconfig で main / preload / renderer / tests をカバー）
+# 型エラーの確認（単一 tsconfig で renderer / tests をカバー）
 pnpm type-check
 ```
 
@@ -331,6 +339,9 @@ rm -rf node_modules
 pnpm install
 ```
 
+- Rust 側のビルド成果物が壊れている場合: `cargo clean --manifest-path src-tauri/Cargo.toml`
+- ffmpeg / ffprobe が見つからない場合: `pnpm prepare:binaries`（配置スクリプトを再実行）
+
 ### サムネイル生成エラー
 
 - FFmpeg が正しくインストールされているか確認
@@ -338,6 +349,12 @@ pnpm install
 - ファイルパスに特殊文字が含まれていないか確認
 
 ### データベースエラー
+
+データの保存先（`movie-library.db` の場所）:
+
+- macOS: `~/Library/Application Support/movie-library/`
+- Windows: `C:\Users\<ユーザー名>\AppData\Roaming\movie-library\`
+- 開発時（`pnpm dev`）: プロジェクト直下
 
 - アプリを完全に終了して再起動
 - `movie-library.db` ファイルを削除（データは失われます）
@@ -364,9 +381,9 @@ MIT License - 詳細は [LICENSE](LICENSE) ファイルを参照してくださ�
 
 ## 📞 サポート
 
-- 🐛 バグレポート: [Issues](https://github.com/iku/movie-library/issues)
-- 💡 機能要望: [Issues](https://github.com/iku/movie-library/issues)
-- 📖 ドキュメント: [Wiki](https://github.com/iku/movie-library/wiki)
+- 🐛 バグレポート: [Issues](https://github.com/d-plusone/movie-library/issues)
+- 💡 機能要望: [Issues](https://github.com/d-plusone/movie-library/issues)
+- 📖 ドキュメント: [Wiki](https://github.com/d-plusone/movie-library/wiki)
 
 ---
 
