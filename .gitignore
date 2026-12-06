@@ -17,18 +17,6 @@ ffprobe-bin/
 build/Release/
 build/Debug/
 
-# Electron
-*.app
-*.exe
-*.dmg
-*.deb
-*.rpm
-*.AppImage
-*.snap
-
-# Electron builder
-.electron-builder-env
-
 # TypeScript build info
 *.tsbuildinfo
 
