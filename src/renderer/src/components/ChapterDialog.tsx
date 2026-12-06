@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ipc, queryKeys } from "../api/ipc";
 import { parseChapters } from "../lib/chapters";
-import { formatDuration, pathToFileUrl } from "../lib/format";
+import { formatDuration, parseDateTimeValue, pathToFileUrl } from "../lib/format";
 import { useFocusTrap } from "../lib/hooks";
 import { useUi } from "../state/UiContext";
 
@@ -83,7 +83,7 @@ export function ChapterDialog() {
   if (request === null || video === null || items.length === 0) return null;
 
   const current = items[Math.max(0, Math.min(index, items.length - 1))];
-  const thumbVersion = video.updatedAt instanceof Date ? video.updatedAt.getTime() : 0;
+  const thumbVersion = parseDateTimeValue(video.updatedAt);
 
   return (
     <div

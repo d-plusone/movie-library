@@ -1,17 +1,17 @@
 /**
- * IPC アクセスと React Query のキー定義
+ * バックエンドアクセスと React Query のキー定義
  */
-import type { ElectronAPI } from "../../../types/electron-api";
+import type { BackendAPI } from "../../../types/backend-api";
 import type { ProgressEvent } from "../../../types/types";
 
-/** window.electronAPI へのアクセス（preload が注入する） */
-export function ipc(): ElectronAPI {
-  if (window.electronAPI === undefined) {
+/** window.backendAPI へのアクセス（tauri.ts が注入する） */
+export function ipc(): BackendAPI {
+  if (window.backendAPI === undefined) {
     throw new Error(
-      "electronAPI is not available - preload script may not have loaded",
+      "backendAPI is not available - Tauri backend may not have loaded",
     );
   }
-  return window.electronAPI;
+  return window.backendAPI;
 }
 
 export const queryKeys = {

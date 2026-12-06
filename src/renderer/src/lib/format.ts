@@ -31,10 +31,20 @@ export function getFileExtension(filename: string): string {
 }
 
 /**
+ * ISO 8601 文字列など日時文字列を epoch ミリ秒へ変換する（不正な場合は 0）。
+ * Tauri の JSON IPC では日時は文字列で来るため、Date 専用だった箇所はこれを使う。
+ */
+export function parseDateTimeValue(value?: string | Date | null): number {
+  if (value === null || value === undefined) return 0;
+  const time = value instanceof Date ? value.getTime() : Date.parse(value);
+  return Number.isFinite(time) ? time : 0;
+}
+
+/**
  * ファイルパスを local-file:// URL へ変換する。
  *
  * 開発時はレンダラーが http://localhost 配信されるため file:// の直読みが
- * Chromium のセキュリティ制限でブロックされる。そこで main 側で登録した
+ * セキュリティ制限でブロックされる。そこで Rust バックエンドが登録した
  * カスタムプロトコル local-file:// 経由でローカルファイルを読む。
  *
  * スキーマは standard 特権で登録されておりホストが必須のため、

@@ -235,7 +235,7 @@ export function VideoArea({ videos, listRef }: VideoAreaProps) {
       return;
     }
 
-    const watchedAt = rawStatus === "watched" ? new Date() : null;
+    const watchedAt = rawStatus === "watched" ? new Date().toISOString() : null;
     try {
       const results = await Promise.allSettled(
         targetVideoIds.map((videoId) =>

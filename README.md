@@ -1,6 +1,8 @@
 # Movie Library
 
-Mac/Windows 対応の Electron 製動画管理アプリケーション。React による直感的な UI で動画ファイルの整理、サムネイル表示、評価管理、内蔵プレーヤーでの再生などができます。
+Mac/Windows 対応の Tauri（Rust）製動画管理アプリケーション。React による直感的な UI で動画ファイルの整理、サムネイル表示、評価管理、内蔵プレーヤーでの再生などができます。
+
+> 旧 Electron 版からの移行にあたり、既存の SQLite データベース（`movie-library.db`）はそのまま引き継げます。データ保存先も Electron 版と同じフォルダ（`movie-library`）を使うため、再スキャンなしでライブラリがそのまま使えます。
 
 ## 🎬 機能
 
@@ -32,12 +34,13 @@ Mac/Windows 対応の Electron 製動画管理アプリケーション。React �
 ### 技術仕様
 
 - **プラットフォーム**: macOS (Apple Silicon), Windows 10/11 (x64)
-- **フレームワーク**: Electron 43
+- **フレームワーク**: Tauri 2（Rust バックエンド）+ WebView
 - **UI**: React 19 + TypeScript（strict・`any`/`unknown` 禁止）+ TanStack Query
-- **ビルド**: electron-vite（main / preload / renderer 統合）
-- **データベース**: SQLite (Prisma ORM)
-- **動画処理**: FFmpeg / FFprobe（バンドル済み）
-- **テスト**: Vitest
+- **ビルド**: Tauri CLI（`pnpm tauri build`）。フロントは Vite、バックエンドは Cargo
+- **データベース**: SQLite（rusqlite、既存 DB と互換）
+- **動画処理**: FFmpeg / FFprobe（バンドル済み。`scripts/prepare-tauri-binaries.mjs` が配置）
+- **テスト**: Vitest（TS）+ `cargo test`（Rust）
+- **内蔵プレーヤーの注意**: Tauri では macOS が WKWebView、Windows が WebView2 のため、Electron/Chromium と比べてコーデック対応が異なります（特に macOS では WebM/VP9 等が再生できない場合があります。その場合は外部プレーヤー連携または MP4 変換をご利用ください）
 - **サポート形式**: MP4, MOV, MKV, WebM など（再生は Chromium 対応形式に依存。MPEG-TS 等は拡張子チェックから変換可能）
 
 ### パフォーマンス最適化
@@ -78,7 +81,7 @@ function processVideo(video: Video): VideoUpdateData {
 
 - 未使用の変数・インポート・関数の警告が有効になっています
 - 型安全性を確保するためのルールが設定されています
-- コミット前には必ず `npm run lint` でチェックしてください
+- コミット前には必ず `pnpm lint` でチェックしてください
 
 ### AI 開発者への注意
 
@@ -94,8 +97,8 @@ AI による開発支援を受ける際は、以下の点にご注意くださ�
 
 1. [Releases](https://github.com/d-plusone/movie-library/releases) から最新版をダウンロード
 2. お使いのプラットフォーム用のファイルを選択:
-   - **macOS**: `Movie Library-x.x.x-arm64.dmg`
-   - **Windows**: `Movie Library Setup x.x.x.exe`
+   - **macOS**: `Movie Library_x.x.x_aarch64.dmg`
+   - **Windows**: `Movie Library_x.x.x_x64-setup.exe`
 
 ### ⚠️ macOS で「壊れている」と表示される場合
 
@@ -119,8 +122,8 @@ cd movie-library
 # 依存関係をインストール（パッケージマネージャは pnpm）
 pnpm install
 
-# アプリを起動（ビルドして electron を起動）
-pnpm start
+# アプリを起動（Tauri 開発モード）
+pnpm dev
 ```
 
 ## 🚀 使い方
@@ -162,7 +165,8 @@ pnpm start
 
 - Node.js 22.12+（`.nvmrc` 参照）
 - pnpm 11+
-- FFmpeg / FFprobe（スクリプトが自動準備）
+- Rust stable toolchain（`rustup` でインストール。[Tauri の前提条件](https://v2.tauri.app/start/prerequisites/) も参照）
+- FFmpeg / FFprobe（ビルド時にスクリプトが自動配置。開発時は PATH 上のものでも可）
 
 ### セットアップ
 
@@ -170,71 +174,73 @@ pnpm start
 # 依存関係をインストール
 pnpm install
 
-# 開発モード（Vite 開発サーバー + Electron、renderer はホットリロード）
+# 開発モード（Vite + Tauri。renderer はホットリロード、Rust 側は自動再コンパイル）
 pnpm dev
 
-# ビルド（main / preload / renderer を out/ へ出力）
-pnpm build:vite
+# フロントエンドのみビルド（dist-renderer/ へ出力）
+pnpm build:renderer
 
-# 型チェック（単一 tsconfig で main / preload / renderer / tests をカバー）
+# 型チェック（単一 tsconfig で renderer / tests をカバー）
 pnpm type-check
 
 # ユニットテスト
-pnpm test
+pnpm test                                     # TypeScript (Vitest)
+cargo test --manifest-path src-tauri/Cargo.toml   # Rust
 
-# パッケージビルド（electron-builder の before-build フックが対象バイナリを検証）
-pnpm build:mac    # macOS用
-pnpm build:win    # Windows用（macOSからのクロスビルドの場合は下記参照）
-pnpm build:all    # 全プラットフォーム
+# パッケージビルド（ffmpeg/ffprobe の配置とフロントビルドを自動実行）
+pnpm build:mac    # macOS用（macOS 上で実行）
+pnpm build:win    # Windows用（Windows 上で実行）
 ```
 
-### Windows ビルド（macOS からのクロスビルド）
+### Windows ビルド
 
-Windows 版を macOS からビルドする場合は、Windows 用 optional dependency を先に取得します。
-その後は通常の `pnpm build:win` を実行してください。
+Tauri では macOS から Windows 向けインストーラーを作るクロスビルドはできません。
+Windows 版は Windows マシン（または GitHub Actions の windows-latest）上でビルドしてください。
 
 ```bash
-# Windows用 ffmpeg.exe を取得（pnpm-workspace.yaml の supportedArchitectures を利用）
+# Windows 上で依存関係をインストール（ffmpeg.exe を取得）
 pnpm install --frozen-lockfile
 
-# Windowsビルドを実行
+# Windowsビルドを実行（prepare スクリプトが ffmpeg.exe / ffprobe.exe を配置する）
 pnpm build:win
 ```
 
-`electron-builder` の `scripts/before-build.js` が次を確認します:
-
-- `node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe` の存在
-- 不足している場合は、パッケージ作成を中断して取得コマンドを案内
+バイナリの配置は `scripts/prepare-tauri-binaries.mjs` が行い、不足している場合は
+取得方法を案内して中断します（`pnpm tauri build` の beforeBuildCommand から自動実行）。
 
 ### プロジェクト構造
 
 ```
 movie-library/
 ├── src/
-│   ├── main/              # メインプロセス (CJS)
-│   │   └── index.ts       # IPC ハンドラ、ウィンドウ管理、local-file プロトコル
-│   ├── preload/           # プリロードスクリプト（contextBridge）
-│   │   └── index.ts
-│   ├── renderer/          # レンダラープロセス (React 19 + TypeScript)
+│   ├── renderer/          # フロントエンド (React 19 + TypeScript)
 │   │   ├── index.html     # エントリ HTML
 │   │   ├── styles.css     # スタイルシート
 │   │   └── src/
-│   │       ├── main.tsx   # React エントリ
+│   │       ├── main.tsx   # React エントリ（Tauri API の注入もここで行う）
 │   │       ├── App.tsx    # レイアウト・キーボード操作・起動時処理
-│   │       ├── api/       # IPC アクセスと操作フロー
+│   │       ├── api/       # Tauri invoke/listen への接続層と操作フロー
 │   │       ├── state/     # コンテキスト（テーマ/通知/進捗/フィルタ/UI）
 │   │       ├── components/# UI コンポーネント群
-│   │       └── lib/       # フォーマット・フィルタ・フック等のユーティリティ
-│   ├── scanner/           # 動画スキャン (VideoScanner)
-│   ├── thumbnail/         # サムネイル生成 (ThumbnailGenerator)
-│   ├── database/          # データベース (PrismaDatabaseManager)
-│   ├── utils/             # ffmpeg-utils / container 判定 / media-parsers / logger
-│   └── types/             # 型契約（electron-api.ts = IPC の真実源, types.ts）
-├── tests/                 # Vitest ユニットテスト
-├── scripts/               # ビルドスクリプト (after-pack / before-build / prepare-ffprobe 等)
-├── prisma/                # Prismaスキーマとマイグレーション
-├── electron.vite.config.ts # electron-vite 設定
-├── out/                   # electron-vite ビルド成果物（gitignore）
+│   │   └── lib/           # フォーマット・フィルタ・フック等のユーティリティ
+│   └── types/             # 型契約（backend-api.ts = IPC の真実源, types.ts）
+├── src-tauri/             # Rust バックエンド (Tauri 2)
+│   ├── src/
+│   │   ├── lib.rs         # ウィンドウ/メニュー/プロトコル登録と起動処理
+│   │   ├── commands.rs    # Tauri コマンド（旧 IPC ハンドラ）
+│   │   ├── db.rs          # SQLite データ層（rusqlite、既存 DB 互換）
+│   │   ├── scanner.rs     # 動画スキャン
+│   │   ├── thumbnail.rs   # サムネイル生成
+│   │   ├── duplicates.rs  # 重複検出・削除
+│   │   ├── remux.rs       # MP4 リマックス/高品質変換
+│   │   ├── watcher.rs     # フォルダ監視・NAS 再接続
+│   │   └── container.rs / playback.rs / media_parsers.rs / network_mount.rs
+│   ├── capabilities/      # Tauri パーミッション定義
+│   ├── resources/         # ffmpeg/ffprobe のステージング先（ビルド時に配置）
+│   └── tauri.conf.json    # Tauri 設定
+├── tests/                 # Vitest ユニットテスト（renderer の純粋ロジック）
+├── scripts/               # prepare-tauri-binaries / バージョン管理スクリプト
+├── vite.config.ts         # Vite 設定（root は src/renderer）
 └── .github/workflows/     # CI/CDワークフロー
 ```
 
@@ -284,9 +290,7 @@ ffmpeg バイナリの問題の可能性があります:
 - データベース: `movie-library.db`
 - サムネイル: `thumbnails/` フォルダ
 
-アンインストール設定:
-
-- `deleteAppDataOnUninstall: false` - データは削除されません
+アンインストール時も AppData（上記フォルダ）には触れないため、データは削除されません
 
 ### MOV ファイルが表示されない
 
@@ -337,35 +341,14 @@ pnpm install
 
 - アプリを完全に終了して再起動
 - `movie-library.db` ファイルを削除（データは失われます）
-- スキーマ更新が反映されない場合: `pnpm prisma:generate` を実行
+- 旧形式の日付などが残っている場合: アプリ起動時に自動で正規化されます（Rust 側の `db.rs` が移行を兼ねます）
 
 ### Windows アンインストールの問題
 
-通常のアンインストールが失敗する場合:
-
-1. **force-uninstall ツールを使用**:
-
-   - `tools/force-uninstall.bat` を管理者権限で実行
-   - または `tools/force-uninstall.ps1` (PowerShell 版)
-
-2. **詳細なトラブルシューティング**:
-   - [WINDOWS_UNINSTALL_GUIDE.md](WINDOWS_UNINSTALL_GUIDE.md) を参照
-
-## 📁 プロジェクト構造
-
-```
-movie-library/
-├── src/                    # ソースコード
-├── assets/                 # アイコンなどのアセット
-├── tools/                  # ユーティリティツール
-│   ├── force-uninstall.bat # Windows強制アンインストール(バッチ)
-│   ├── force-uninstall.ps1 # Windows強制アンインストール(PowerShell)
-│   └── README.md           # ツールの説明
-├── installer/              # インストーラースクリプト
-│   ├── installer.nsh       # NSIS カスタムスクリプト
-│   └── README.md           # インストーラーの説明
-└── docs/                   # ドキュメント
-```
+Tauri の NSIS インストーラーでアンインストールする場合は「アプリと機能」から
+Movie Library を選択してください。アンインストールでアプリ本体（Program Files 側）は
+削除されますが、データ（`%APPDATA%\movie-library`）は削除されず残ります。
+完全に消したい場合は、エクスプローラーで上記フォルダを手動で削除してください。
 
 ## 📄 ライセンス
 

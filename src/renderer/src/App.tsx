@@ -164,11 +164,11 @@ function Shell() {
     const onVideoRemoved = (): void => {
       void qc.invalidateQueries({ queryKey: queryKeys.videos });
     };
-    window.electronAPI.onVideoAdded(onVideoAdded);
-    window.electronAPI.onVideoRemoved(onVideoRemoved);
+    window.backendAPI.onVideoAdded(onVideoAdded);
+    window.backendAPI.onVideoRemoved(onVideoRemoved);
     return () => {
-      window.electronAPI.offVideoAdded(onVideoAdded);
-      window.electronAPI.offVideoRemoved(onVideoRemoved);
+      window.backendAPI.offVideoAdded(onVideoAdded);
+      window.backendAPI.offVideoRemoved(onVideoRemoved);
     };
   }, [qc]);
 
@@ -193,9 +193,9 @@ function Shell() {
       // 切断中に増えたファイルを取り込むには再スキャンが必要
       void qc.invalidateQueries({ queryKey: queryKeys.videos });
     };
-    window.electronAPI.onDirectoryStatusChanged(handler);
+    window.backendAPI.onDirectoryStatusChanged(handler);
     return () => {
-      window.electronAPI.offDirectoryStatusChanged(handler);
+      window.backendAPI.offDirectoryStatusChanged(handler);
     };
   }, [qc, notify]);
 
@@ -209,11 +209,11 @@ function Shell() {
         await addDirectoriesFlow({ qc, notify });
       });
     };
-    window.electronAPI.onOpenSettings(onOpenSettings);
-    window.electronAPI.onOpenAddDirectory(onOpenAddDirectory);
+    window.backendAPI.onOpenSettings(onOpenSettings);
+    window.backendAPI.onOpenAddDirectory(onOpenAddDirectory);
     return () => {
-      window.electronAPI.offOpenSettings(onOpenSettings);
-      window.electronAPI.offOpenAddDirectory(onOpenAddDirectory);
+      window.backendAPI.offOpenSettings(onOpenSettings);
+      window.backendAPI.offOpenAddDirectory(onOpenAddDirectory);
     };
   }, [ui, qc, notify]);
 

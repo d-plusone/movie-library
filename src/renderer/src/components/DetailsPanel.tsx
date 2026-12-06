@@ -9,6 +9,7 @@ import {
   formatDuration,
   formatFileSize,
   formatFps,
+  parseDateTimeValue,
   pathToFileUrl,
 } from "../lib/format";
 import { useNotify } from "../state/NotificationContext";
@@ -19,7 +20,7 @@ const PLACEHOLDER_THUMBNAIL =
   "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMzIwIiBoZWlnaHQ9IjE4MCIgdmlld0JveD0iMCAwIDMyMCAxODAiIGZpbGw9Im5vbmUiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+CjxyZWN0IHdpZHRoPSIzMjAiIGhlaWdodD0iMTgwIiBmaWxsPSIjRjVGNUY3Ii8+CjxwYXRoIGQ9Ik0xMjggNzJMMTkyIDEwOEwxMjggMTQ0VjcyWiIgZmlsbD0iIzk5OTk5OSIvPgo8L3N2Zz4K";
 
 function thumbUrl(video: Video, path: string): string {
-  const version = video.updatedAt instanceof Date ? video.updatedAt.getTime() : 0;
+  const version = parseDateTimeValue(video.updatedAt);
   return `${pathToFileUrl(path)}?t=${version}`;
 }
 

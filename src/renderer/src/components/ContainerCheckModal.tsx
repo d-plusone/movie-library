@@ -49,7 +49,7 @@ export function ContainerCheckModal() {
   // 進捗リスナーはモーダル生存中のみ張る
   useEffect(() => {
     if (!open) return;
-    const api = window.electronAPI;
+    const api = window.backendAPI;
 
     const onCheck = (data: OperationProgress): void => {
       setProgress(data);

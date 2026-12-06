@@ -94,3 +94,10 @@ thumbnails/
 *.sqlite3
 
 /generated/prisma
+
+# Tauri
+/src-tauri/target/
+dist-renderer/
+
+# staged ffmpeg/ffprobe binaries (scripts/prepare-tauri-binaries.mjs)
+/src-tauri/resources/ffmpeg-bin/*/

@@ -1,5 +1,5 @@
 /**
- * main プロセスからの進捗イベントを集約する（旧 UnifiedProgressManager の移植）
+ * バックエンドからの進捗イベントを集約する（旧 UnifiedProgressManager の移植）
  *
  * - scan / rescan / thumbnail の各チャネルを受信し、統一オーバーレイ用の状態へ変換する
  * - 進捗の開始と完了はトーストにも流す。完了メッセージ（件数入り）は main 側が送るため
@@ -245,7 +245,7 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    const api = window.electronAPI;
+    const api = window.backendAPI;
 
     const handle = (channel: ProgressChannel, data: IncomingProgress): void => {
       const event = normalizeProgressEvent(channel, data);

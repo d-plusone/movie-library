@@ -22,9 +22,14 @@ export interface SortSpec {
 const collator = new Intl.Collator("ja");
 
 function compareValues(a: Video[SortField], b: Video[SortField]): number {
-  // Date 型
-  if (a instanceof Date && b instanceof Date) {
-    return a.getTime() - b.getTime();
+  // ISO 8601 日時文字列（createdAt / addedAt）
+  if (
+    typeof a === "string" &&
+    typeof b === "string" &&
+    /^\d{4}-\d{2}-\d{2}[T ]/.test(a) &&
+    /^\d{4}-\d{2}-\d{2}[T ]/.test(b)
+  ) {
+    return Date.parse(a) - Date.parse(b);
   }
   // bigint 型（size）
   if (typeof a === "bigint" && typeof b === "bigint") {

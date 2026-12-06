@@ -14,10 +14,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # リリース前に lint / type-check を高速に検証するジョブ
+  # リリース前に lint / type-check / テストを高速に検証するジョブ
   quality:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Check out Git repository
         uses: actions/checkout@v5
@@ -49,14 +49,30 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Generate Prisma Client
-        run: pnpm run prisma:generate
-
       - name: Lint
         run: pnpm run lint:check
 
       - name: Type check
         run: pnpm run type-check
+
+      - name: Test (TypeScript)
+        run: pnpm test
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
+
+      - name: Test (Rust)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
   release:
     needs: quality
@@ -65,7 +81,9 @@ jobs:
 
     strategy:
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - os: macos-latest
+          - os: windows-latest
 
     steps:
       - name: Check out Git repository
@@ -100,27 +118,29 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
-      - name: Update package.json version
-        run: pnpm version ${{ steps.get_version.outputs.VERSION }} --no-git-tag-version
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Python
-        uses: actions/setup-python@v6
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
         with:
-          python-version: "3.11"
+          workspaces: src-tauri
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Sync version to Tauri config
+        shell: bash
+        run: node scripts/sync-version.js ${{ steps.get_version.outputs.VERSION }}
 
       - name: Verify ffmpeg binary (macOS)
         if: matrix.os == 'macos-latest'
         shell: bash
         run: |
-          # @ffmpeg-installer/darwin-arm64 は optionalDependencies のため
-          # macOS (arm64) ランナーでは pnpm install が自動インストールする
           if [ -f "node_modules/@ffmpeg-installer/darwin-arm64/ffmpeg" ]; then
             echo "✅ @ffmpeg-installer/darwin-arm64/ffmpeg ready"
           else
-            echo "❌ darwin-arm64 ffmpeg not found（macOS ランナーが arm64 でない可能性）"
+            echo "❌ darwin-arm64 ffmpeg not found"
             exit 1
           fi
 
@@ -128,9 +148,6 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: bash
         run: |
-          # @ffmpeg-installer/win32-x64 は optionalDependencies のため
-          # Windows ランナーでは pnpm install が自動インストールする
-          # ※ npm install を混在させると pnpm の node_modules 構造でクラッシュするため使わない
           if [ -f "node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe" ]; then
             echo "✅ @ffmpeg-installer/win32-x64/ffmpeg.exe ready"
           else
@@ -138,57 +155,30 @@ jobs:
             exit 1
           fi
 
-      - name: Install electron-rebuild
-        run: pnpm install -g @electron/rebuild@3.6.0
-
-      - name: Rebuild native modules with electron-rebuild (macOS)
+      - name: Build/release Tauri app (macOS)
         if: matrix.os == 'macos-latest'
-        run: electron-rebuild
-
-      - name: Rebuild native modules with electron-rebuild (Windows)
-        if: matrix.os == 'windows-latest'
-        env:
-          npm_config_target_arch: x64
-          npm_config_target_platform: win32
-        run: electron-rebuild
-
-      - name: Verify version before build
-        shell: bash
         run: |
-          echo "Building version: $(node -p "require('./package.json').version")"
-          echo "Git tag: ${{ github.ref }}"
-          echo "Extracted version: ${{ steps.get_version.outputs.VERSION }}"
-
-      - name: Build/release Electron app (macOS)
-        if: matrix.os == 'macos-latest'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # アドホック署名（"-"）: Apple Developer証明書不要でGatekeeperをパス可能にする
-          # 本格リリース時は以下を有効化:
-          # CSC_LINK: ${{ secrets.CSC_LINK }}
-          # CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          DEBUG: electron-builder
-        run: |
-          # package.json の mac.target は arm64 専用（ユニバーサルではない）
-          # build:optimized:publish は prisma:generate + build:ts を内包
-          pnpm run build:optimized:publish
-
-          # ビルド結果の確認
+          # アドホック署名 ("-"): APPLE_ID 等が無ければ公証はスキップされる
+          pnpm tauri build
           echo "Build results:"
-          ls -la dist/
+          ls -la src-tauri/target/release/bundle/dmg/
 
-          # DMGファイルの確認
-          for dmg in dist/*.dmg; do
-            if [ -f "$dmg" ]; then
-              echo "Generated DMG: $(basename "$dmg")"
-              echo "Size: $(ls -lh "$dmg" | awk '{print $5}')"
-            fi
-          done
-
-      - name: Build/release Electron app (Windows)
+      - name: Build/release Tauri app (Windows)
         if: matrix.os == 'windows-latest'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: pnpm run build:win:publish
+        run: pnpm tauri build
+
+      - name: Upload to GitHub Release (macOS)
+        if: matrix.os == 'macos-latest'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: src-tauri/target/release/bundle/dmg/*.dmg
+
+      - name: Upload to GitHub Release (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi

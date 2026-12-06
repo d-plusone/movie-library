@@ -27,19 +27,20 @@ export interface Video {
   rating?: number;
   tags?: string[];
   duration: number;
-  size: bigint;
+  size: number;
   width: number;
   height: number;
-  addedAt: Date;
-  modifiedAt?: Date;
+  /** ISO 8601 文字列（Tauri の JSON IPC では Date オブジェクトは渡らない） */
+  addedAt: string;
+  modifiedAt?: string;
   thumbnailPath?: string;
   chapterThumbnails?: ChapterThumbnail[];
   fps?: number;
   codec?: string;
   bitrate?: number;
-  createdAt?: Date;
-  updatedAt?: Date;
-  watchedAt?: Date;
+  createdAt?: string;
+  updatedAt?: string;
+  watchedAt?: string;
   watchPosition?: number;
   /** 変換前ファイルなど、ディスクには残すが通常一覧には出さない動画 */
   hidden?: boolean;
@@ -53,7 +54,7 @@ export interface Directory {
   id?: number;
   path: string;
   name: string;
-  addedAt: Date;
+  addedAt: string;
 }
 
 /**
@@ -85,13 +86,13 @@ export interface VideoCreateData {
   filename: string;
   title?: string;
   duration?: number;
-  size?: bigint;
+  size?: number;
   width?: number;
   height?: number;
   fps?: number;
   codec?: string;
   bitrate?: number;
-  addedAt?: Date;
+  addedAt?: string;
   createdAt?: string;
   modifiedAt?: string;
   thumbnailPath?: string;
@@ -104,7 +105,8 @@ export interface VideoUpdateData {
   description?: string;
   thumbnailPath?: string;
   chapterThumbnails?: ChapterThumbnail[];
-  watchedAt?: Date | null;
+  /** ISO 8601 文字列。null は視聴記録の消去 */
+  watchedAt?: string | null;
   watchPosition?: number;
 }
 
@@ -372,7 +374,7 @@ export interface ScanError {
   filePath: string;
   error: string;
   errorCode?: string;
-  timestamp: Date;
+  timestamp: string;
 }
 
 export interface ComprehensiveScanResult {
@@ -415,7 +417,7 @@ export interface VideoMetadata {
   format: {
     duration?: number | string;
     bit_rate?: number | string;
-    size?: bigint | string;
+    size?: number | string;
     format_name?: string;
   };
   streams: Array<{
@@ -437,7 +439,7 @@ export interface DuplicateVideo {
   id: number;
   path: string;
   filename: string;
-  size: bigint;
+  size: number;
   width: number;
   height: number;
   duration: number;

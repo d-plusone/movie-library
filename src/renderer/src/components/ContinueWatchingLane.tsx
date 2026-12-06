@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { formatDuration } from "../lib/format";
+import { formatDuration, parseDateTimeValue } from "../lib/format";
 import { useFocusTrap } from "../lib/hooks";
 import { PLACEHOLDER_THUMBNAIL, thumbnailUrl } from "../lib/thumbnails";
 import { useUi } from "../state/UiContext";
@@ -11,7 +11,7 @@ interface ContinueWatchingLaneProps {
 }
 
 function watchedSortValue(video: Video): number {
-  return video.watchedAt instanceof Date ? video.watchedAt.getTime() : 0;
+  return parseDateTimeValue(video.watchedAt);
 }
 
 export function ContinueWatchingLane({ videos, onPlay }: ContinueWatchingLaneProps) {

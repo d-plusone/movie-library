@@ -139,7 +139,7 @@ export function PlayerModal() {
 
     if (saveWatchEnabled()) {
       void ipc()
-        .updateVideo(video.id, { watchedAt: new Date() })
+        .updateVideo(video.id, { watchedAt: new Date().toISOString() })
         .catch((e: Error) => console.error("Failed to record watchedAt:", e));
     }
 

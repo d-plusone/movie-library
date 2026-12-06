@@ -3,17 +3,16 @@ import { filterVideos } from "../src/renderer/src/lib/filters";
 import type { FilterState, Video } from "../src/renderer/src/types";
 
 function video(id: number, tags: string[], rating: number): Video {
-  const now = new Date("2026-01-01T00:00:00.000Z");
   return {
     id,
     path: `/videos/${id}.mp4`,
     title: `Video ${id}`,
     filename: `${id}.mp4`,
     duration: 60,
-    size: 1n,
+    size: 1,
     width: 1920,
     height: 1080,
-    addedAt: now,
+    addedAt: "2026-01-01T00:00:00.000Z",
     tags,
     rating,
   };

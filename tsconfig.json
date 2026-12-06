@@ -1,16 +1,16 @@
 {
     "compilerOptions": {
         "target": "ES2022",
-        // tsc は型チェック専用（出力は electron-vite）。bundler 解決には ES2015+ が必要
+        // tsc は型チェック専用（出力は Vite）。bundler 解決には ES2015+ が必要
         "module": "ESNext",
-        // electron-vite (Rollup/esbuild) がビルドを行うため tsc は型チェックのみ
+        // Vite がビルドを行うため tsc は型チェックのみ
         "noEmit": true,
         "strict": true,
         "esModuleInterop": true,
         "allowSyntheticDefaultImports": true,
         "skipLibCheck": true,
         "forceConsistentCasingInFileNames": true,
-        // 単一 tsconfig で main / preload / renderer / tests をカバーする。
+        // 単一 tsconfig で renderer / tests をカバーする。
         // （VSCode は tsconfig.json という名前のファイルのみをプロジェクト境界として
         //   認識するため、分割設定だと renderer 配下が「設定なし」となり誤検出が出る）
         "jsx": "react-jsx",
@@ -29,18 +29,19 @@
         "noUnusedParameters": true
     },
     "include": [
-        "main.ts",
-        "preload.ts",
         "src/**/*.ts",
         "src/**/*.tsx",
         "src/types/**/*.d.ts",
-        "tests/**/*.ts"
+        "tests/**/*.ts",
+        "vite.config.ts"
     ],
     "exclude": [
         "node_modules",
         "out",
         "dist",
+        "dist-renderer",
         "dist-ts",
-        "build"
+        "build",
+        "src-tauri"
     ]
 }
