@@ -37,7 +37,8 @@ export interface VideoItemProps {
   onDrop: (videoId: number) => void;
   onDragEnd: () => void;
   onPlay: (video: Video) => void;
-  onThumbnailLoadError: (videoId: number) => void;
+  /** サムネイル読み込みエラー時の補修。完了（成功可否）まで待てるよう Promise を返す */
+  onThumbnailLoadError: (videoId: number) => Promise<boolean> | void;
 }
 
 export function VideoItem({
@@ -66,6 +67,27 @@ export function VideoItem({
   const [loadedIndices, setLoadedIndices] = useState<Set<number>>(
     () => new Set([0]),
   );
+  // 読み込み完了（または失敗確定）した画像の src 一覧。
+  // 完了するまで画像を表示せず、サムネイル領域にスピナーを出すことで
+  // 「リンク切れ」アイコンが一瞬見えるのを防ぐ。
+  const [settledImageSrcs, setSettledImageSrcs] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const markImageSettled = (src: string): void => {
+    setSettledImageSrcs((current) => {
+      if (current.has(src)) return current;
+      const next = new Set(current);
+      next.add(src);
+      return next;
+    });
+  };
+  const handleImageLoadError = (src: string): void => {
+    // 補修が終わるまではスピナーを出し続ける（補修中もリンク切れを見せない）。
+    // 補修に失敗した場合のみ確定させ、壊れた表示に戻す。
+    void Promise.resolve(onThumbnailLoadError(video.id))
+      .catch(() => undefined)
+      .finally(() => markImageSettled(src));
+  };
   const checkboxGestureRef = useRef<VideoSelectionGesture>({
     ctrlKey: false,
     metaKey: false,
@@ -124,6 +146,11 @@ export function VideoItem({
       return next.size === current.size ? current : next;
     });
   }, [activeIndex, hovering, images.length, isGrid]);
+
+  // 表示中の画像が読み込み完了していない間はスピナーを出す
+  const activeImageSrc = images[activeIndex]?.src;
+  const showThumbnailSpinner =
+    activeImageSrc !== undefined && !settledImageSrcs.has(activeImageSrc);
 
   return (
     <div
@@ -212,8 +239,9 @@ export function VideoItem({
                     src={image.src}
                     alt={`${video.title} - ${image.label}`}
                     loading="lazy"
-                    className={`thumbnail-image${imageIndex === activeIndex ? " active" : ""}`}
-                    onError={() => onThumbnailLoadError(video.id)}
+                    className={`thumbnail-image${imageIndex === activeIndex ? " active" : ""}${settledImageSrcs.has(image.src) ? " is-loaded" : ""}`}
+                    onLoad={() => markImageSettled(image.src)}
+                    onError={() => handleImageLoadError(image.src)}
                   />
                 ) : null,
               )}
@@ -240,8 +268,20 @@ export function VideoItem({
             src={images[0]!.src}
             alt={video.title}
             loading="lazy"
-            onError={() => onThumbnailLoadError(video.id)}
+            className={
+              settledImageSrcs.has(images[0]!.src)
+                ? undefined
+                : "thumbnail-image-loading"
+            }
+            onLoad={() => markImageSettled(images[0]!.src)}
+            onError={() => handleImageLoadError(images[0]!.src)}
           />
+        )}
+
+        {showThumbnailSpinner && (
+          <div className="thumbnail-loading" aria-hidden="true">
+            <span className="thumbnail-loading-spinner" />
+          </div>
         )}
 
         <div className="video-duration">{formatDuration(video.duration ?? 0)}</div>

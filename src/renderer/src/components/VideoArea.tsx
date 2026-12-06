@@ -413,22 +413,21 @@ export function VideoArea({ videos, listRef }: VideoAreaProps) {
   };
 
   const repairThumbnailAfterLoadError = useCallback(
-    (videoId: number): void => {
-      if (repairingThumbnailIdsRef.current.has(videoId)) return;
+    async (videoId: number): Promise<boolean> => {
+      if (repairingThumbnailIdsRef.current.has(videoId)) return false;
       repairingThumbnailIdsRef.current.add(videoId);
-      void ipc()
-        .repairThumbnail(videoId)
-        .then(async (repaired) => {
-          if (repaired) {
-            await qc.invalidateQueries({ queryKey: queryKeys.videos });
-          }
-        })
-        .catch((error) => {
-          console.error("Failed to repair thumbnail after image load error:", error);
-        })
-        .finally(() => {
-          repairingThumbnailIdsRef.current.delete(videoId);
-        });
+      try {
+        const repaired = await ipc().repairThumbnail(videoId);
+        if (repaired) {
+          await qc.invalidateQueries({ queryKey: queryKeys.videos });
+        }
+        return repaired;
+      } catch (error) {
+        console.error("Failed to repair thumbnail after image load error:", error);
+        return false;
+      } finally {
+        repairingThumbnailIdsRef.current.delete(videoId);
+      }
     },
     [qc],
   );
