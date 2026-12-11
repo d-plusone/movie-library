@@ -4,22 +4,42 @@
 
 use crate::db::safe_parse_chapter_thumbnails;
 use crate::models::{DeleteVideoRequest, DuplicateGroup, DuplicateVideo};
+use crate::network_mount::{self, MountEntry};
 use crate::state::Shared;
 use md5::Digest;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
-/// ファイル比較時に一度に読み込むバイト数
-const COMPARE_CHUNK_SIZE: usize = 1024 * 1024;
+/// ファイル比較時に一度に読み込むバイト数（SMB 上での往復回数を減らすため大きめに確保する）
+const COMPARE_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 /// ゴミ箱移動と SQLite 更新を同時に走らせる上限
 const DELETE_CONCURRENCY: usize = 4;
 const HASH_PAGE_SIZE: i64 = 500;
 const HASH_CHUNK_SIZE: usize = 64 * 1024;
 
-pub fn files_are_identical(path_a: &Path, path_b: &Path) -> bool {
+/// バッファを EOF まで完全に埋める（SMB では 1 回の read が短く返ることがあるため必須）。
+/// 以前の実装はこの前提がなく、短い読みの差だけで同一ファイルが不一致と判定されうる。
+fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// 進捗（0.0〜1.0）を報告しながらバイト単位で同一かどうかを判定する。
+/// 進捗の通知はパーセント単位で間引く。
+pub fn files_are_identical_with_progress<F>(path_a: &Path, path_b: &Path, mut on_progress: F) -> bool
+where
+    F: FnMut(f64),
+{
     let mut file_a = match std::fs::File::open(path_a) {
         Ok(f) => f,
         Err(_) => return false,
@@ -33,16 +53,21 @@ pub fn files_are_identical(path_a: &Path, path_b: &Path) -> bool {
     if len_a != len_b {
         return false;
     }
+    if len_a == 0 {
+        on_progress(1.0);
+        return true;
+    }
     let mut buf_a = vec![0u8; COMPARE_CHUNK_SIZE];
     let mut buf_b = vec![0u8; COMPARE_CHUNK_SIZE];
     let mut position = 0u64;
+    let mut last_pct: i64 = -1;
     while position < len_a {
         let want = std::cmp::min(COMPARE_CHUNK_SIZE as u64, len_a - position) as usize;
-        let read_a = match file_a.read(&mut buf_a[..want]) {
+        let read_a = match read_full(&mut file_a, &mut buf_a[..want]) {
             Ok(n) => n,
             Err(_) => return false,
         };
-        let read_b = match file_b.read(&mut buf_b[..want]) {
+        let read_b = match read_full(&mut file_b, &mut buf_b[..want]) {
             Ok(n) => n,
             Err(_) => return false,
         };
@@ -50,8 +75,126 @@ pub fn files_are_identical(path_a: &Path, path_b: &Path) -> bool {
             return false;
         }
         position += read_a as u64;
+        let pct = (position * 100 / len_a) as i64;
+        if pct != last_pct {
+            last_pct = pct;
+            on_progress(position as f64 / len_a as f64);
+        }
+    }
+    if last_pct != 100 {
+        on_progress(1.0);
     }
     true
+}
+
+#[allow(dead_code)]
+pub fn files_are_identical(path_a: &Path, path_b: &Path) -> bool {
+    files_are_identical_with_progress(path_a, path_b, |_| {})
+}
+
+/// 削除進捗（呼び出し側が models::DeleteProgress へ変換する）
+#[derive(Debug, Clone)]
+pub struct DeleteProgressEvent {
+    pub current: i64,
+    pub total: i64,
+    pub message: Option<String>,
+    pub detail_current: Option<i64>,
+    pub detail_total: Option<i64>,
+}
+
+fn current_uid() -> Option<String> {
+    static UID_CACHE: OnceLock<Option<String>> = OnceLock::new();
+    UID_CACHE
+        .get_or_init(|| {
+            if let Ok(uid) = std::env::var("UID") {
+                let uid = uid.trim();
+                if !uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()) {
+                    return Some(uid.to_string());
+                }
+            }
+            let output = std::process::Command::new("id")
+                .arg("-u")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
+                Some(text)
+            } else {
+                None
+            }
+        })
+        .clone()
+}
+
+/// ゴミ箱内で衝突しないファイル名を決める（"name.ext" → "name 2.ext" ...）
+fn unique_trash_path(trash_dir: &Path, file_name: &str) -> Option<PathBuf> {
+    let direct = trash_dir.join(file_name);
+    if !direct.exists() {
+        return Some(direct);
+    }
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_name.to_string());
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 2..10_000u32 {
+        let candidate = trash_dir.join(format!("{stem} {n}{ext}"));
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// ネットワークボリューム上の `.Trashes/<uid>/` へ移動する（同一ボリューム内の rename のため高速）。
+/// Finder 経由のゴミ箱移動が SMB 上で遅く・不安定なことへの対策。
+pub fn move_to_volume_trash(mount_point: &Path, file_path: &Path) -> Result<PathBuf, String> {
+    let uid = current_uid().ok_or_else(|| "ユーザーIDを取得できません".to_string())?;
+    let trash_dir = mount_point.join(".Trashes").join(&uid);
+    std::fs::create_dir_all(&trash_dir)
+        .map_err(|e| format!("ボリュームのゴミ箱を作成できません: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&trash_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let file_name = file_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let dest = unique_trash_path(&trash_dir, &file_name)
+        .ok_or_else(|| "ゴミ箱のファイル名を決められません".to_string())?;
+    std::fs::rename(file_path, &dest)
+        .map_err(|e| format!("ボリュームのゴミ箱への移動に失敗しました: {e}"))?;
+    Ok(dest)
+}
+
+/// ゴミ箱へ移動する。ネットワークボリューム上のファイルは同一ボリュームの `.Trashes` へ
+/// rename する（データ転送なしで高速）。失敗時は通常のゴミ箱機構にフォールバックする。
+pub fn move_to_trash_smart(file_path: &Path, mounts: &[MountEntry]) -> Result<(), String> {
+    let path_str = file_path.to_string_lossy().to_string();
+    if let Some(mount) = network_mount::find_mount_for_path(&path_str, mounts) {
+        if network_mount::is_network_mount(Some(mount)) {
+            match move_to_volume_trash(Path::new(&mount.mount_point), file_path) {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    eprintln!(
+                        "ネットワークボリュームのゴミ箱移動に失敗したため通常のゴミ箱を試行します ({}): {error}",
+                        file_path.display()
+                    );
+                }
+            }
+        }
+    }
+    trash::delete(file_path).map_err(|e| format!("ゴミ箱への移動に失敗しました: {e}"))
 }
 
 pub fn calculate_partial_hash(file_path: &Path) -> Result<String, String> {
@@ -233,12 +376,13 @@ pub fn remove_video_file(
     watcher: Option<&crate::watcher::WatcherService>,
     file_path: &Path,
     move_to_trash: bool,
+    mounts: &[MountEntry],
 ) -> Result<(), String> {
     if let Some(watcher) = watcher {
         watcher.mark_expected_file_removal(file_path);
     }
     let result = if move_to_trash {
-        trash::delete(file_path).map_err(|e| format!("ゴミ箱への移動に失敗しました: {e}"))
+        move_to_trash_smart(file_path, mounts)
     } else {
         std::fs::remove_file(file_path).map_err(|e| format!("ファイルの削除に失敗しました: {e}"))
     };
@@ -283,34 +427,63 @@ where
 }
 
 /// 重複削除: 保持動画とバイト単位で一致する場合のみ削除する。
+/// 検証（全バイト比較）の進み具合も含めて進捗を報告する。
 pub async fn delete_videos<F>(
     shared: &Arc<Shared>,
     watcher: &crate::watcher::WatcherService,
     requests: &[DeleteVideoRequest],
     move_to_trash: bool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> (i64, i64)
 where
-    F: FnMut(i64, i64) + Send,
+    F: Fn(DeleteProgressEvent) + Send + Sync + 'static,
 {
     let total = requests.len() as i64;
+    let mounts = Arc::new(network_mount::read_mount_entries().await);
+    let on_progress = Arc::new(on_progress);
+    let requests_owned: Vec<DeleteVideoRequest> = requests.iter().cloned().collect();
+    let results = run_delete_concurrent(requests_owned.len(), |index| {
+        let request = requests_owned[index].clone();
+        let shared_clone = shared.clone();
+        let watcher = watcher;
+        let mounts_clone = mounts.clone();
+        let on_progress_clone = on_progress.clone();
+        async move {
+            let index_i64 = index as i64;
+            let reporter = {
+                let on_progress = on_progress_clone.clone();
+                Arc::new(move |message: String, detail_current: Option<i64>| {
+                    on_progress(DeleteProgressEvent {
+                        current: index_i64,
+                        total,
+                        message: Some(message),
+                        detail_current,
+                        detail_total: detail_current.map(|_| 100),
+                    });
+                }) as Arc<dyn Fn(String, Option<i64>) + Send + Sync>
+            };
+            let result = delete_one_duplicate(
+                &shared_clone,
+                watcher,
+                &request,
+                move_to_trash,
+                &mounts_clone,
+                &reporter,
+            );
+            result
+        }
+    })
+    .await;
     let mut success = 0i64;
     let mut failed = 0i64;
-    let mut completed = 0i64;
-    let requests_owned: Vec<DeleteVideoRequest> =
-        requests.iter().cloned().collect();
-    // 並列数は削除競合を避けるため逐次チャンクで実行する（ffmpeg と違いファイル移動は直列で十分）
-    for (index, request) in requests_owned.iter().enumerate() {
-        let _ = index;
-        match delete_one_duplicate(shared, watcher, request, move_to_trash) {
+    for (request, result) in requests_owned.iter().zip(results) {
+        match result {
             Ok(()) => success += 1,
             Err(error) => {
                 failed += 1;
                 eprintln!("Failed to delete video {}: {error}", request.video_id);
             }
         }
-        completed += 1;
-        on_progress(completed, total);
     }
     (success, failed)
 }
@@ -320,6 +493,8 @@ fn delete_one_duplicate(
     watcher: &crate::watcher::WatcherService,
     request: &DeleteVideoRequest,
     move_to_trash: bool,
+    mounts: &[MountEntry],
+    reporter: &Arc<dyn Fn(String, Option<i64>) + Send + Sync>,
 ) -> Result<(), String> {
     let video = shared
         .db
@@ -336,13 +511,31 @@ fn delete_one_duplicate(
                 request.verify_against_video_id, video.0
             )
         })?;
-    if !files_are_identical(Path::new(&video.0), Path::new(&reference.0)) {
+    let filename = Path::new(&video.0)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| video.0.clone());
+    reporter(format!("検証中: {filename}"), Some(0));
+    let identical = files_are_identical_with_progress(
+        Path::new(&video.0),
+        Path::new(&reference.0),
+        |ratio| {
+            let pct = (ratio * 100.0).round() as i64;
+            reporter(format!("検証中: {filename} ({pct}%)"), Some(pct));
+        },
+    );
+    if !identical {
         return Err(format!(
             "保持する動画とバイト内容が一致しないため削除をスキップしました（誤検出の可能性）: {}",
             video.0
         ));
     }
-    remove_video_file(Some(watcher), Path::new(&video.0), move_to_trash)?;
+    if move_to_trash {
+        reporter(format!("ゴミ箱へ移動中: {filename}"), Some(90));
+    } else {
+        reporter(format!("削除中: {filename}"), Some(90));
+    }
+    remove_video_file(Some(watcher), Path::new(&video.0), move_to_trash, mounts)?;
     remove_thumbnails(video.1.as_deref(), &video.2);
     // DB 削除に失敗しても次回スキャンで片付く（旧挙動）
     let _ = shared.db.delete_video_by_id(request.video_id);
@@ -363,6 +556,7 @@ where
     let total = video_ids.len() as i64;
     let mut success = 0i64;
     let mut failed = 0i64;
+    let mounts = Arc::new(network_mount::read_mount_entries().await);
     // アプリ自身の削除であることを監視側に先に伝える（TTL 60 秒で自然に失効する）。
     // 並列タスクから watcher を直接参照できないため、ここでまとめて予約する。
     for video_id in video_ids {
@@ -373,7 +567,10 @@ where
     let results = run_delete_concurrent(video_ids.len(), |index| {
         let video_id = video_ids[index];
         let shared_clone = shared.clone();
-        async move { delete_one_library_video(&shared_clone, None, video_id, move_to_trash) }
+        let mounts_clone = mounts.clone();
+        async move {
+            delete_one_library_video(&shared_clone, None, video_id, move_to_trash, &mounts_clone)
+        }
     })
     .await;
     for (i, result) in results.into_iter().enumerate() {
@@ -394,13 +591,14 @@ fn delete_one_library_video(
     watcher: Option<&crate::watcher::WatcherService>,
     video_id: i64,
     move_to_trash: bool,
+    mounts: &[MountEntry],
 ) -> Result<(), String> {
     let video = shared
         .db
         .get_video_for_delete(video_id)
         .map_err(|e| e)?
         .ok_or_else(|| format!("Video {video_id} not found"))?;
-    remove_video_file(watcher, Path::new(&video.0), move_to_trash)?;
+    remove_video_file(watcher, Path::new(&video.0), move_to_trash, mounts)?;
     remove_thumbnails(video.1.as_deref(), &video.2);
     let _ = shared.db.delete_video_by_id(video_id);
     Ok(())
@@ -444,5 +642,73 @@ mod tests {
         assert_eq!(ha.len(), 32);
         let _ = std::fs::remove_file(&a);
         let _ = std::fs::remove_file(&b);
+    }
+
+    #[test]
+    fn identical_compare_reports_progress_to_completion() {
+        let content = vec![42u8; 300_000];
+        let a = temp_file("p1.bin", &content);
+        let b = temp_file("p2.bin", &content);
+        let mut reports: Vec<f64> = Vec::new();
+        let identical =
+            files_are_identical_with_progress(&a, &b, |ratio| reports.push(ratio));
+        assert!(identical);
+        assert!(!reports.is_empty());
+        assert!(reports.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(*reports.last().unwrap(), 1.0);
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+    }
+
+    #[test]
+    fn identical_compare_detects_difference_in_middle() {
+        let content_a = vec![1u8; 200_000];
+        let mut content_b = content_a.clone();
+        content_b[150_000] = 9;
+        let a = temp_file("m1.bin", &content_a);
+        let b = temp_file("m2.bin", &content_b);
+        assert!(!files_are_identical(&a, &b));
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+    }
+
+    #[test]
+    fn unique_trash_path_avoids_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "movie-library-trash-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("movie.mp4"), b"x").unwrap();
+        std::fs::write(dir.join("movie 2.mp4"), b"x").unwrap();
+        let candidate = unique_trash_path(&dir, "movie.mp4").unwrap();
+        assert_eq!(candidate.file_name().unwrap(), "movie 3.mp4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_to_volume_trash_moves_into_dot_trashes() {
+        let base = std::env::temp_dir().join(format!(
+            "movie-library-volume-trash-{}",
+            std::process::id()
+        ));
+        let mount = base.join("mount");
+        let movie_dir = mount.join("videos");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        let source = movie_dir.join("clip.mp4");
+        std::fs::write(&source, b"data").unwrap();
+
+        let dest = move_to_volume_trash(&mount, &source).unwrap();
+        assert!(!source.exists());
+        assert!(dest.exists());
+        assert!(dest.starts_with(mount.join(".Trashes")));
+        assert_eq!(dest.file_name().unwrap(), "clip.mp4");
+
+        // 同名ファイルを2つ目も衝突なく移動できる
+        std::fs::write(&source, b"data2").unwrap();
+        let dest2 = move_to_volume_trash(&mount, &source).unwrap();
+        assert_ne!(dest, dest2);
+        assert!(dest2.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -60,6 +60,7 @@ const STALE_AFTER_MS = 30000;
 
 type ProgressChannel =
   | "scan-progress"
+  | "watch-progress"
   | "rescan-progress"
   | "thumbnail-progress"
   | "delete-progress"
@@ -92,6 +93,8 @@ function bindingFor(
   switch (channel) {
     case "scan-progress":
       return { id: "scan-progress", label: "ディレクトリをスキャン中", owner: false };
+    case "watch-progress":
+      return { id: "watch-progress", label: "ライブラリを更新中", owner: false };
     case "rescan-progress":
       return { id: "settings-rescan-all", label: "全ての動画を再スキャン中", owner: true };
     case "thumbnail-progress":
@@ -147,6 +150,8 @@ function normalizeProgressEvent(
     message:
       deleteProgress.message ??
       `動画を削除中 (${deleteProgress.current}/${deleteProgress.total})`,
+    detailCurrent: deleteProgress.detailCurrent,
+    detailTotal: deleteProgress.detailTotal,
     // バックグラウンド処理の進捗はトーストを連続表示しない。
     silent: true,
   };
@@ -232,6 +237,13 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
    * イベント処理時に状態と一緒に更新するため、連続イベントでも開始判定を誤らない
    */
   const entriesRef = useRef<ProgressEntry[]>([]);
+  /**
+   * 開始トーストを表示済みの操作 id。
+   * 30 秒間イベントが無いとエントリが stale 扱いで完了・除去されるため、
+   * エントリの有無だけで判定すると同じ操作でトーストが再表示されてしまう。
+   * 操作の完了（done）でのみ解除する。
+   */
+  const notifiedRef = useRef<Set<string>>(new Set());
 
   const updateEntries = useCallback(
     (updater: (current: ProgressEntry[]) => ProgressEntry[]) => {
@@ -258,13 +270,20 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
 
       if (!event.silent) {
         if (event.kind === "progress" && isNewOperation) {
-          notify(
-            event.message ?? `${binding.label} (${event.current}/${event.total})`,
-            "info",
-          );
+          if (!notifiedRef.current.has(binding.id)) {
+            notifiedRef.current.add(binding.id);
+            notify(
+              event.message ?? `${binding.label} (${event.current}/${event.total})`,
+              "info",
+            );
+          }
         } else if (event.kind === "done") {
           notify(event.message, event.type ?? "success");
         }
+      }
+      // 完了した操作は次の開始トーストを許可する（silent 完了でも解除する）
+      if (event.kind === "done") {
+        notifiedRef.current.delete(binding.id);
       }
 
       // 連続イベントで開始判定を誤らないよう、状態と ref を同期的に進める
@@ -275,6 +294,8 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
 
     const onScan = (data: ProgressEvent): void =>
       handle("scan-progress", data);
+    const onWatch = (data: ProgressEvent): void =>
+      handle("watch-progress", data);
     const onRescan = (data: ProgressEvent): void =>
       handle("rescan-progress", data);
     const onThumbnail = (data: ProgressEvent): void =>
@@ -287,6 +308,7 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
       handle("container-convert-progress", data);
 
     api.onScanProgress(onScan);
+    api.onWatchProgress(onWatch);
     api.onRescanProgress(onRescan);
     api.onThumbnailProgress(onThumbnail);
     api.onDeleteProgress(onDelete);
@@ -296,6 +318,7 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
     // 他のプログレスチャネルと同様にアンマウント時に必ず解除する。
     return () => {
       api.offScanProgress(onScan);
+      api.offWatchProgress(onWatch);
       api.offRescanProgress(onRescan);
       api.offThumbnailProgress(onThumbnail);
       api.offDeleteProgress(onDelete);

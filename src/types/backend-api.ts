@@ -144,6 +144,9 @@ export interface BackendAPI {
   // ---- Event listeners ----
   onScanProgress(callback: (data: ProgressEvent) => void): void;
   offScanProgress(callback: (data: ProgressEvent) => void): void;
+  /** ファイル監視による追加・削除の処理進捗（手動スキャンとは別チャネル） */
+  onWatchProgress(callback: (data: ProgressEvent) => void): void;
+  offWatchProgress(callback: (data: ProgressEvent) => void): void;
   onRescanProgress(callback: (data: ProgressEvent) => void): void;
   offRescanProgress(callback: (data: ProgressEvent) => void): void;
   onThumbnailProgress(callback: (data: ProgressEvent) => void): void;

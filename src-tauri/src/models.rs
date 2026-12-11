@@ -135,6 +135,20 @@ impl ProgressEvent {
         }
     }
 
+    /// 件数の分母が未確定なフェーズ（ディレクトリ走査中など）の進捗。
+    /// total = 0 は「不確定」として扱われ、進捗バーは 0% のままメッセージだけ更新される。
+    pub fn indeterminate(message: impl Into<String>) -> Self {
+        ProgressEvent::Progress {
+            current: 0,
+            total: 0,
+            message: Some(message.into()),
+            file: None,
+            detail_current: None,
+            detail_total: None,
+            silent: None,
+        }
+    }
+
     pub fn silent_progress(current: i64, total: i64, message: impl Into<String>) -> Self {
         ProgressEvent::Progress {
             current,
@@ -203,6 +217,11 @@ pub struct DeleteProgress {
     pub completed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// 現在のファイル内での進み具合（検証率など。0〜100）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_current: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail_total: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

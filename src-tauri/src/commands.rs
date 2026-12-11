@@ -35,6 +35,21 @@ fn emit_operation(handle: &AppHandle, channel: &str, payload: OperationProgress)
     let _ = handle.emit(channel, payload);
 }
 
+/// ディレクトリ走査フェーズの進捗コールバック（NAS では数分かかることがある）。
+/// 件数の分母が分からないため、発見件数だけを不確定進捗として流す。
+fn walk_progress_callback(
+    handle: AppHandle,
+    channel: &'static str,
+) -> Arc<dyn Fn(usize) + Send + Sync> {
+    Arc::new(move |count| {
+        emit_progress(
+            &handle,
+            channel,
+            ProgressEvent::silent_progress(0, 0, format!("ディレクトリを走査中... ({count} 件)")),
+        );
+    })
+}
+
 fn error_string(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
@@ -505,19 +520,30 @@ pub async fn scan_directories(
     state: State<'_, AppState>,
 ) -> Result<ScanResult, String> {
     let directories = available_directory_paths(&state, "skipped during scan").await?;
+    emit_progress(
+        &app,
+        "scan-progress",
+        ProgressEvent::indeterminate("ディレクトリを走査中..."),
+    );
+    let walk_progress = walk_progress_callback(app.clone(), "scan-progress");
     let handle = app.clone();
-    let result = scanner::comprehensive_scan(&state.shared, &directories, move |current, total, file| {
-        emit_progress(
-            &handle,
-            "scan-progress",
-            ProgressEvent::progress_file(
-                current,
-                total,
-                format!("スキャン中: {file}"),
-                file,
-            ),
-        );
-    })
+    let result = scanner::comprehensive_scan(
+        &state.shared,
+        &directories,
+        Some(walk_progress),
+        move |current, total, file| {
+            emit_progress(
+                &handle,
+                "scan-progress",
+                ProgressEvent::progress_file(
+                    current,
+                    total,
+                    format!("スキャン中: {file}"),
+                    file,
+                ),
+            );
+        },
+    )
     .await;
     for deleted_path in &result.deleted_videos {
         if !state.shared.db.remove_video_by_path(deleted_path) {
@@ -579,19 +605,30 @@ pub async fn rescan_all_videos(
     state: State<'_, AppState>,
 ) -> Result<ScanResult, String> {
     let directories = available_directory_paths(&state, "skipped during rescan").await?;
+    emit_progress(
+        &app,
+        "rescan-progress",
+        ProgressEvent::indeterminate("ディレクトリを走査中..."),
+    );
+    let walk_progress = walk_progress_callback(app.clone(), "rescan-progress");
     let handle = app.clone();
-    let result = scanner::force_rescan_all(&state.shared, &directories, move |current, total, file| {
-        emit_progress(
-            &handle,
-            "rescan-progress",
-            ProgressEvent::progress_file(
-                current,
-                total,
-                format!("再スキャン中: {file}"),
-                file,
-            ),
-        );
-    })
+    let result = scanner::force_rescan_all(
+        &state.shared,
+        &directories,
+        Some(walk_progress),
+        move |current, total, file| {
+            emit_progress(
+                &handle,
+                "rescan-progress",
+                ProgressEvent::progress_file(
+                    current,
+                    total,
+                    format!("再スキャン中: {file}"),
+                    file,
+                ),
+            );
+        },
+    )
     .await;
     for deleted_path in &result.deleted_videos {
         let _ = state.shared.db.remove_video_by_path(deleted_path);
@@ -1701,6 +1738,8 @@ pub async fn delete_videos(
             total,
             completed: None,
             message: None,
+            detail_current: None,
+            detail_total: None,
         },
     );
     let handle = app.clone();
@@ -1709,14 +1748,16 @@ pub async fn delete_videos(
         &state.watcher,
         &requests,
         move_to_trash,
-        move |current, total| {
+        move |event: duplicates::DeleteProgressEvent| {
             let _ = handle.emit(
                 "delete-progress",
                 DeleteProgress {
-                    current,
-                    total,
+                    current: event.current,
+                    total: event.total,
                     completed: None,
-                    message: None,
+                    message: event.message,
+                    detail_current: event.detail_current,
+                    detail_total: event.detail_total,
                 },
             );
         },
@@ -1731,6 +1772,8 @@ pub async fn delete_videos(
             message: Some(format!(
                 "動画の削除が完了しました（{success}件成功、{failed}件失敗）"
             )),
+            detail_current: None,
+            detail_total: None,
         },
     );
     Ok(DeleteVideosResult { success, failed })
@@ -1752,6 +1795,8 @@ pub async fn delete_library_videos(
             total,
             completed: None,
             message: None,
+            detail_current: None,
+            detail_total: None,
         },
     );
     let handle = app.clone();
@@ -1768,6 +1813,8 @@ pub async fn delete_library_videos(
                     total,
                     completed: None,
                     message: None,
+                    detail_current: None,
+                    detail_total: None,
                 },
             );
         },
@@ -1782,6 +1829,8 @@ pub async fn delete_library_videos(
             message: Some(format!(
                 "動画の削除が完了しました（{success}件成功、{failed}件失敗）"
             )),
+            detail_current: None,
+            detail_total: None,
         },
     );
     Ok(DeleteVideosResult { success, failed })

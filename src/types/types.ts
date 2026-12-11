@@ -182,7 +182,7 @@ export interface ScanPreviewResult {
 }
 
 /**
- * プログレスイベント（scan-progress / rescan-progress / thumbnail-progress チャネルのペイロード）
+ * プログレスイベント（scan-progress / watch-progress / rescan-progress / thumbnail-progress チャネルのペイロード）
  * 「進捗中」と「完了」を判別可能ユニオンで表現する
  */
 export type ProgressEvent =
@@ -474,4 +474,7 @@ export interface DeleteProgress {
   completed?: boolean;
   /** 完了時の内部向けメッセージ。進捗オーバーレイでは必要に応じて利用する */
   message?: string;
+  /** 現在のファイル内での進み具合（検証率など。0〜100） */
+  detailCurrent?: number;
+  detailTotal?: number;
 }

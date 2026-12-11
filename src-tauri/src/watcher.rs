@@ -729,7 +729,7 @@ impl WatcherService {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         self.emit_progress(
-            "scan-progress",
+            "watch-progress",
             ProgressEvent::silent_progress(
                 0,
                 1,
@@ -742,14 +742,14 @@ impl WatcherService {
                 self.emit("video-added", file_path.to_string_lossy().to_string());
                 match &video {
                     Some(_) => self.emit_progress(
-                        "scan-progress",
+                        "watch-progress",
                         ProgressEvent::done(
                             format!("新しい動画が追加されました: {basename}"),
                             "success",
                         ),
                     ),
                     None => self.emit_progress(
-                        "scan-progress",
+                        "watch-progress",
                         ProgressEvent::Done {
                             message: "新しい動画は追加されませんでした".to_string(),
                             type_: Some("info".to_string()),
@@ -806,7 +806,7 @@ impl WatcherService {
             Err(error) => {
                 eprintln!("Error processing new video file: {}: {error}", file_path.display());
                 self.emit_progress(
-                    "scan-progress",
+                    "watch-progress",
                     ProgressEvent::done(
                         format!("新しい動画の追加に失敗しました: {basename}"),
                         "error",
@@ -851,13 +851,13 @@ impl WatcherService {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         self.emit_progress(
-            "scan-progress",
+            "watch-progress",
             ProgressEvent::silent_progress(0, 1, format!("動画を削除中: {basename}")),
         );
         let _ = self.shared.db.remove_video_by_path(&file_str);
         self.emit("video-removed", file_str.clone());
         self.emit_progress(
-            "scan-progress",
+            "watch-progress",
             ProgressEvent::done(format!("動画が削除されました: {basename}"), "info"),
         );
     }

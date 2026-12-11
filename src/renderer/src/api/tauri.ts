@@ -103,6 +103,9 @@ const deleteProgressListeners = createListenerPair<DeleteProgress>(
   "delete-progress",
 );
 const scanProgressListeners = createListenerPair<ProgressEvent>("scan-progress");
+const watchProgressListeners = createListenerPair<ProgressEvent>(
+  "watch-progress",
+);
 const rescanProgressListeners = createListenerPair<ProgressEvent>(
   "rescan-progress",
 );
@@ -265,6 +268,12 @@ const backendAPI: BackendAPI = {
   },
   offScanProgress: (callback: (data: ProgressEvent) => void) => {
     scanProgressListeners.off(callback);
+  },
+  onWatchProgress: (callback: (data: ProgressEvent) => void) => {
+    watchProgressListeners.on(callback);
+  },
+  offWatchProgress: (callback: (data: ProgressEvent) => void) => {
+    watchProgressListeners.off(callback);
   },
   onRescanProgress: (callback: (data: ProgressEvent) => void) => {
     rescanProgressListeners.on(callback);

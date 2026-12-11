@@ -15,11 +15,26 @@ use crate::state::Shared;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 
 pub const SUPPORTED_EXTENSIONS: [&str; 15] = [
     ".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".3gp",
     ".ogv", ".ts", ".mts", ".m2ts",
 ];
+
+/// ffprobe などスキャン対象 1 件あたりの処理の同時実行数。
+/// ネットワーク越しの ffprobe は 1 本あたり数百 ms かかるため、並列化で短縮する。
+const PROCESS_CONCURRENCY: usize = 4;
+
+/// ディレクトリ走査で見つけた 1 ファイル分の情報。
+/// 走査時の stat 結果を保持し、後段で同じファイルをもう一度 stat しないようにする。
+#[derive(Debug, Clone)]
+pub struct WalkedFile {
+    pub path: PathBuf,
+    /// 更新時刻（ミリ秒）。取得できなかった場合は 0
+    pub modified_ms: i64,
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -74,8 +89,14 @@ fn is_skipped_entry_name(name: &str) -> bool {
 pub struct ScanState {
     pub existing_videos: HashMap<String, VideoScanComparisonRecord>,
     pub problematic_paths: HashSet<String>,
-    pub all_current_files: Vec<PathBuf>,
+    pub all_current_files: Vec<WalkedFile>,
     pub deleted_paths: Vec<String>,
+}
+
+fn basename_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 /// ディレクトリを再帰的に走査してファイル一覧を返す。
@@ -83,9 +104,15 @@ pub struct ScanState {
 /// - ディレクトリの読み取りに失敗した場合は failedDirs に記録する
 ///   （呼び出し側はこの配下を削除判定から除外する）
 /// - 実体の重複訪問（シンボリックリンクの循環）は canonical path で防止する
-pub fn get_all_files(directory: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut files: Vec<PathBuf> = Vec::new();
+/// - on_progress には発見したファイル数が定期的に渡される（NAS での長時間走査の可視化用）
+pub fn get_all_files_with_progress<F>(directory: &Path, on_progress: F) -> (Vec<WalkedFile>, Vec<PathBuf>)
+where
+    F: Fn(usize),
+{
+    let mut files: Vec<WalkedFile> = Vec::new();
     let mut failed_dirs: Vec<PathBuf> = Vec::new();
+    let mut discovered = 0usize;
+    let mut last_report = Instant::now();
     let visited_real_dirs = std::cell::RefCell::new(HashSet::<PathBuf>::new());
 
     let walker = walkdir::WalkDir::new(directory)
@@ -122,7 +149,22 @@ pub fn get_all_files(directory: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
                     continue;
                 }
                 if entry.file_type().is_file() {
-                    files.push(entry.path().to_path_buf());
+                    // 走査時点のメタデータを保持し、後段での再 stat を避ける
+                    let metadata = entry.metadata().ok();
+                    let modified_ms = metadata
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .map(systemtime_to_millis)
+                        .unwrap_or(0);
+                    files.push(WalkedFile {
+                        path: entry.path().to_path_buf(),
+                        modified_ms,
+                    });
+                    discovered += 1;
+                    if discovered % 256 == 0 || last_report.elapsed() >= Duration::from_millis(500) {
+                        last_report = Instant::now();
+                        on_progress(discovered);
+                    }
                 }
             }
             Err(error) => {
@@ -137,6 +179,7 @@ pub fn get_all_files(directory: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         }
     }
 
+    on_progress(discovered);
     (files, failed_dirs)
 }
 
@@ -155,10 +198,12 @@ pub async fn collect_scan_state(
     directories: &[PathBuf],
     errors: &mut Vec<ScanError>,
     context_label: &str,
+    on_walk_progress: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 ) -> ScanState {
-    let mut all_current_files: Vec<PathBuf> = Vec::new();
+    let mut all_current_files: Vec<WalkedFile> = Vec::new();
     let mut scanned_dirs: HashSet<PathBuf> = HashSet::new();
     let mut failed_subdirs: HashSet<PathBuf> = HashSet::new();
+    let mut discovered_total = 0usize;
 
     for dir in directories {
         // アクセス可否（タイムアウトなしの単純チェック。NAS 切断時はここで失敗する）
@@ -166,12 +211,20 @@ pub async fn collect_scan_state(
             Ok(_) => {
                 let dir_for_task = dir.clone();
                 let fallback_dir = dir.clone();
-                let (files, failed) =
-                    tokio::task::spawn_blocking(move || get_all_files(&dir_for_task))
-                        .await
-                        .unwrap_or_else(|_| (Vec::new(), vec![fallback_dir]));
+                let base = discovered_total;
+                let progress = on_walk_progress.clone();
+                let (files, failed) = tokio::task::spawn_blocking(move || {
+                    get_all_files_with_progress(&dir_for_task, move |count| {
+                        if let Some(callback) = &progress {
+                            callback(base + count);
+                        }
+                    })
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), vec![fallback_dir]));
+                discovered_total += files.len();
                 for file in files {
-                    if is_video_file(&file) {
+                    if is_video_file(&file.path) {
                         all_current_files.push(file);
                     }
                 }
@@ -207,7 +260,7 @@ pub async fn collect_scan_state(
 
     let current_file_paths: HashSet<String> = all_current_files
         .iter()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|f| f.path.to_string_lossy().to_string())
         .collect();
 
     let mut deleted_paths: Vec<String> = Vec::new();
@@ -291,38 +344,24 @@ pub async fn preview_scan(
     directories: &[PathBuf],
 ) -> crate::models::ScanPreviewResult {
     let mut errors: Vec<ScanError> = Vec::new();
-    let state = collect_scan_state(shared, directories, &mut errors, "preview").await;
+    // プレビューは走査の進捗を表示しない（モーダル側のローディング表示に任せる）
+    let state = collect_scan_state(shared, directories, &mut errors, "preview", None).await;
     let mut already_counted: HashSet<String> = HashSet::new();
     let mut total_new = 0i64;
     let mut total_updated = 0i64;
 
-    for file_path in &state.all_current_files {
-        let key = file_path.to_string_lossy().to_string();
+    for walked in &state.all_current_files {
+        let key = walked.path.to_string_lossy().to_string();
         let Some(existing) = state.existing_videos.get(&key) else {
             total_new += 1;
             already_counted.insert(key);
             continue;
         };
-        match tokio::fs::metadata(file_path).await {
-            Ok(stats) => {
-                let mtime_ms = stats
-                    .modified()
-                    .map(systemtime_to_millis)
-                    .unwrap_or(0);
-                let existing_ms = iso_to_millis(&existing.modified_at).unwrap_or(0);
-                if existing_ms != mtime_ms {
-                    total_updated += 1;
-                    already_counted.insert(key);
-                }
-            }
-            Err(error) => {
-                errors.push(ScanError {
-                    file_path: key,
-                    error: error.to_string(),
-                    error_code: error.raw_os_error().map(|c| c.to_string()),
-                    timestamp: crate::db::now_iso(),
-                });
-            }
+        // 走査時に取得済みの mtime を使う（ここで再度 stat しない）
+        let existing_ms = iso_to_millis(&existing.modified_at).unwrap_or(0);
+        if existing_ms != walked.modified_ms {
+            total_updated += 1;
+            already_counted.insert(key);
         }
     }
 
@@ -355,13 +394,21 @@ pub struct ComprehensiveScanOutcome {
 pub async fn comprehensive_scan<F>(
     shared: &Arc<Shared>,
     directories: &[PathBuf],
+    on_walk_progress: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     mut on_progress: F,
 ) -> ComprehensiveScanOutcome
 where
     F: FnMut(i64, i64, String),
 {
     let mut result = ComprehensiveScanOutcome::default();
-    let state = collect_scan_state(shared, directories, &mut result.errors, "scan").await;
+    let state = collect_scan_state(
+        shared,
+        directories,
+        &mut result.errors,
+        "scan",
+        on_walk_progress,
+    )
+    .await;
     result.deleted_videos.extend(state.deleted_paths.iter().cloned());
 
     let problematic_videos: Vec<String> = state.problematic_paths.iter().cloned().collect();
@@ -369,44 +416,87 @@ where
     let mut processed_count = 0i64;
     let mut already_processed: HashSet<String> = HashSet::new();
 
-    for file_path in &state.all_current_files {
-        processed_count += 1;
-        let basename = file_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        on_progress(processed_count, total_files, basename.clone());
-
-        let key = file_path.to_string_lossy().to_string();
-        let existing = state.existing_videos.get(&key);
-        let needs_process = match existing {
+    // 変更が無いファイルは走査時の mtime だけで判定できるため、先に進捗だけ進める。
+    // 変更・新規ファイルは ffprobe を並列実行するためのキューへ回す。
+    let mut queue: Vec<(PathBuf, Option<VideoScanComparisonRecord>)> = Vec::new();
+    let mut unchanged_count = 0i64;
+    for walked in &state.all_current_files {
+        let key = walked.path.to_string_lossy().to_string();
+        let existing = state.existing_videos.get(&key).cloned();
+        let needs_process = match &existing {
             None => true,
-            Some(existing_video) => match tokio::fs::metadata(file_path).await {
-                Ok(stats) => {
-                    let mtime_ms = stats.modified().map(systemtime_to_millis).unwrap_or(0);
-                    iso_to_millis(&existing_video.modified_at).unwrap_or(0) != mtime_ms
-                }
-                Err(_) => true,
-            },
-        };
-        if !needs_process {
-            continue;
-        }
-        match process_file(shared, file_path, false, existing).await {
-            Ok(Some(video)) => {
-                if existing.is_none() {
-                    result.new_videos.push(video);
-                } else {
-                    result.updated_videos.push(video);
-                }
-                already_processed.insert(key);
+            Some(existing_video) => {
+                iso_to_millis(&existing_video.modified_at).unwrap_or(0) != walked.modified_ms
             }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("Error processing file: {}: {error}", file_path.display());
+        };
+        if needs_process {
+            queue.push((walked.path.clone(), existing));
+        } else {
+            unchanged_count += 1;
+        }
+    }
+    // 変更なしファイルは一瞬で確認できるため、1 件ずつイベントを送らずまとめて進捗に反映する
+    // （数万件でも IPC や再描画を溢れさせない）
+    if unchanged_count > 0 {
+        processed_count += unchanged_count;
+        on_progress(
+            processed_count,
+            total_files,
+            format!("変更なし: {unchanged_count} 件を確認"),
+        );
+    }
+
+    let mut join_set: JoinSet<(
+        PathBuf,
+        Option<VideoScanComparisonRecord>,
+        Result<Option<ProcessedVideo>, String>,
+    )> = JoinSet::new();
+    let mut next = 0usize;
+    loop {
+        while join_set.len() < PROCESS_CONCURRENCY && next < queue.len() {
+            let (path, existing) = queue[next].clone();
+            let shared_clone = shared.clone();
+            join_set.spawn(async move {
+                let processed = process_file(&shared_clone, &path, false, existing.as_ref()).await;
+                (path, existing, processed)
+            });
+            next += 1;
+        }
+        let Some(joined) = join_set.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok((path, existing, processed)) => {
+                processed_count += 1;
+                on_progress(processed_count, total_files, basename_of(&path));
+                let key = path.to_string_lossy().to_string();
+                match processed {
+                    Ok(Some(video)) => {
+                        if existing.is_none() {
+                            result.new_videos.push(video);
+                        } else {
+                            result.updated_videos.push(video);
+                        }
+                        already_processed.insert(key);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("Error processing file: {}: {error}", path.display());
+                        result.errors.push(ScanError {
+                            file_path: key,
+                            error,
+                            error_code: None,
+                            timestamp: crate::db::now_iso(),
+                        });
+                    }
+                }
+            }
+            Err(join_error) => {
+                processed_count += 1;
+                on_progress(processed_count, total_files, String::new());
                 result.errors.push(ScanError {
-                    file_path: key.clone(),
-                    error,
+                    file_path: String::new(),
+                    error: format!("スキャン処理が中断されました: {join_error}"),
                     error_code: None,
                     timestamp: crate::db::now_iso(),
                 });
@@ -420,10 +510,7 @@ where
         }
         processed_count += 1;
         let path_buf = PathBuf::from(&problematic_path);
-        let basename = path_buf
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let basename = basename_of(&path_buf);
         on_progress(processed_count, total_files, format!("再処理: {basename}"));
         let existing = state.existing_videos.get(&problematic_path);
         match process_file(shared, &path_buf, true, existing).await {
@@ -458,53 +545,91 @@ pub struct ForceRescanOutcome {
 pub async fn force_rescan_all<F>(
     shared: &Arc<Shared>,
     directories: &[PathBuf],
+    on_walk_progress: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     mut on_progress: F,
 ) -> ForceRescanOutcome
 where
     F: FnMut(i64, i64, String),
 {
     let mut result = ForceRescanOutcome::default();
-    let state = collect_scan_state(shared, directories, &mut result.errors, "rescan").await;
+    let state = collect_scan_state(
+        shared,
+        directories,
+        &mut result.errors,
+        "rescan",
+        on_walk_progress,
+    )
+    .await;
     result.deleted_videos.extend(state.deleted_paths.iter().cloned());
 
     let total_files = state.all_current_files.len() as i64;
     let mut processed_count = 0i64;
-    for file_path in &state.all_current_files {
+
+    let mut join_set: JoinSet<(
+        PathBuf,
+        Option<VideoScanComparisonRecord>,
+        Result<Option<ProcessedVideo>, String>,
+    )> = JoinSet::new();
+    let mut next = 0usize;
+    loop {
+        while join_set.len() < PROCESS_CONCURRENCY && next < state.all_current_files.len() {
+            let path = state.all_current_files[next].path.clone();
+            let existing = state
+                .existing_videos
+                .get(&path.to_string_lossy().to_string())
+                .cloned();
+            let shared_clone = shared.clone();
+            join_set.spawn(async move {
+                let processed = process_file(&shared_clone, &path, true, existing.as_ref()).await;
+                (path, existing, processed)
+            });
+            next += 1;
+        }
+        let Some(joined) = join_set.join_next().await else {
+            break;
+        };
         processed_count += 1;
         result.total_processed += 1;
-        let basename = file_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        on_progress(processed_count, total_files, basename);
-
-        let key = file_path.to_string_lossy().to_string();
-        let existing = state.existing_videos.get(&key);
-        match process_file(shared, file_path, true, existing).await {
-            Ok(Some(video)) => {
-                let has_changes = match existing {
-                    Some(existing_video) => {
-                        existing_video.duration != video.duration
-                            || existing_video.width != video.width
-                            || existing_video.height != video.height
-                            || existing_video.size != video.size
-                            || existing_video.title != video.title
+        match joined {
+            Ok((path, existing, processed)) => {
+                on_progress(processed_count, total_files, basename_of(&path));
+                match processed {
+                    Ok(Some(video)) => {
+                        let has_changes = match &existing {
+                            Some(existing_video) => {
+                                existing_video.duration != video.duration
+                                    || existing_video.width != video.width
+                                    || existing_video.height != video.height
+                                    || existing_video.size != video.size
+                                    || existing_video.title != video.title
+                            }
+                            None => true,
+                        };
+                        if has_changes {
+                            result.total_updated += 1;
+                            result.updated_videos.push(video.clone());
+                        }
+                        result.processed_videos.push(video);
                     }
-                    None => true,
-                };
-                if has_changes {
-                    result.total_updated += 1;
-                    result.updated_videos.push(video.clone());
+                    Ok(None) => {}
+                    Err(error) => {
+                        result.total_errors += 1;
+                        eprintln!("Error processing video file: {}: {error}", path.display());
+                        result.errors.push(ScanError {
+                            file_path: path.to_string_lossy().to_string(),
+                            error,
+                            error_code: None,
+                            timestamp: crate::db::now_iso(),
+                        });
+                    }
                 }
-                result.processed_videos.push(video);
             }
-            Ok(None) => {}
-            Err(error) => {
+            Err(join_error) => {
                 result.total_errors += 1;
-                eprintln!("Error processing video file: {}: {error}", file_path.display());
+                on_progress(processed_count, total_files, String::new());
                 result.errors.push(ScanError {
-                    file_path: key,
-                    error,
+                    file_path: String::new(),
+                    error: format!("再スキャン処理が中断されました: {join_error}"),
                     error_code: None,
                     timestamp: crate::db::now_iso(),
                 });
@@ -670,6 +795,30 @@ mod tests {
         assert!(!is_video_file(Path::new("/a/b/.hidden.mp4")));
         assert!(!is_video_file(Path::new("/a/b/movie.txt")));
         assert!(!is_video_file(Path::new("/a/b/.DS_Store")));
+    }
+
+    #[test]
+    fn walk_collects_metadata_and_reports_progress() {
+        let dir = std::env::temp_dir().join(format!(
+            "movie-library-walk-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"data").unwrap();
+
+        let counts = std::cell::RefCell::new(Vec::<usize>::new());
+        let (files, failed) =
+            get_all_files_with_progress(&dir, |n| counts.borrow_mut().push(n));
+
+        assert!(failed.is_empty());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, file);
+        // 走査時の mtime を保持している（後段で再 stat しない）
+        assert!(files[0].modified_ms > 0);
+        assert_eq!(counts.borrow().last().copied(), Some(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
