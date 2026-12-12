@@ -966,13 +966,28 @@ pub async fn generate_incomplete_thumbnails(
             break;
         }
     }
+    let (message, toast_type, silent) = if total_count == 0 {
+        ("補完が必要なサムネイルはありませんでした".to_string(), "info", true)
+    } else if generated < total_count {
+        (
+            format!("一部のサムネイルを補完できませんでした ({generated}/{total_count})"),
+            "warning",
+            false,
+        )
+    } else {
+        (
+            format!("不完全なサムネイルを補完しました ({generated}/{total_count})"),
+            "info",
+            false,
+        )
+    };
     emit_progress(
         &app,
         "thumbnail-progress",
         ProgressEvent::Done {
-            message: format!("不完全なサムネイルを補完しました ({generated}/{total_count})"),
-            type_: Some("info".to_string()),
-            silent: Some(generated == 0),
+            message,
+            type_: Some(toast_type.to_string()),
+            silent: Some(silent),
         },
     );
     Ok(IncompleteThumbnailsResult {

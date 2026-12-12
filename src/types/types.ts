@@ -168,6 +168,8 @@ export interface ScanResult {
   totalDeleted?: number;
   totalProcessed?: number;
   totalErrors?: number;
+  /** 処理に失敗したファイルの詳細（件数だけでは原因が分からないため表示に使う） */
+  errors?: ScanError[];
 }
 
 /** 実際のDB更新を行わずに算出したスキャン差分。 */

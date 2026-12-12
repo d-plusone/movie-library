@@ -321,9 +321,11 @@ pub async fn collect_scan_state(
 pub async fn get_video_metadata(shared: &Arc<Shared>, file_path: &Path) -> Result<FfprobeMetadata, String> {
     let ffprobe = ffmpeg::get_ffprobe_path(shared)
         .ok_or_else(|| "ffprobe not found".to_string())?;
+    // -v error: 成功時は影響なし。失敗時に ffprobe の理由（moov atom not found 等）を
+    // stderr から受け取り、エラーメッセージとして表示できるようにする。
     let args: Vec<String> = [
         "-v",
-        "quiet",
+        "error",
         "-print_format",
         "json",
         "-show_format",

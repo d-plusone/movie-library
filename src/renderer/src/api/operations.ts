@@ -4,7 +4,7 @@
  */
 import type { QueryClient } from "@tanstack/react-query";
 import { ipc, queryKeys } from "./ipc";
-import type { NotificationType } from "../types";
+import type { NotificationType, ScanError } from "../types";
 
 export interface OperationDeps {
   qc: QueryClient;
@@ -21,6 +21,26 @@ async function invalidateLibraryData(qc: QueryClient): Promise<void> {
 
 function messageOf(e: Error | string): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * スキャンで発生したエラーの詳細を通知する。
+ * 件数だけでは原因が分からないため、先頭数件はファイル名と理由まで表示する。
+ */
+function notifyScanErrors(
+  notify: (message: string, type?: NotificationType) => void,
+  errors: ScanError[],
+): void {
+  const MAX_DETAILS = 3;
+  for (const error of errors.slice(0, MAX_DETAILS)) {
+    const name = error.filePath.split(/[\\/]/).pop() || error.filePath;
+    const reason =
+      error.error.length > 160 ? `${error.error.slice(0, 160)}…` : error.error;
+    notify(`スキャンエラー: ${name}（${reason}）`, "warning");
+  }
+  if (errors.length > MAX_DETAILS) {
+    notify(`ほか ${errors.length - MAX_DETAILS} 件のスキャンエラー`, "warning");
+  }
 }
 
 /** フォルダ選択 → 登録 → 自動スキャン → 必要ならサムネイル生成までの一連の流れ */
@@ -47,6 +67,7 @@ export async function addDirectoriesFlow(deps: OperationDeps): Promise<void> {
 
     const result = await ipc().scanDirectories();
     await invalidateLibraryData(qc);
+    notifyScanErrors(notify, result.errors ?? []);
 
     const hasNew =
       result.totalNew > 0 || result.totalUpdated > 0 || result.totalReprocessed > 0;
@@ -68,10 +89,11 @@ export async function addDirectoriesFlow(deps: OperationDeps): Promise<void> {
 
 /** 登録済みディレクトリの包括スキャン（差分検出） */
 export async function scanDirectoriesFlow(deps: OperationDeps): Promise<void> {
-  const { qc } = deps;
+  const { notify, qc } = deps;
   try {
     const result = await ipc().scanDirectories();
     await invalidateLibraryData(qc);
+    notifyScanErrors(notify, result.errors ?? []);
 
     const shouldGenerateThumbnails =
       result.totalNew > 0 || result.totalUpdated > 0 || result.totalReprocessed > 0;
@@ -135,8 +157,9 @@ export async function rescanAllFlow(deps: OperationDeps): Promise<void> {
     // その後の自動サムネイル生成まで完了してから resolve する。
     // 進捗と完了トーストは main の進捗イベント側から出るため、ここでは
     // データの再取得だけを行う（以前は中間通知用の setTimeout を挟んでいた）。
-    await ipc().rescanAllVideos();
+    const result = await ipc().rescanAllVideos();
     await invalidateLibraryData(qc);
+    notifyScanErrors(notify, result.errors ?? []);
   } catch (e) {
     console.error("Error rescanning all videos:", e);
     notify(`全動画再スキャンに失敗しました (${messageOf(e as Error)})`, "error");

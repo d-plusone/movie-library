@@ -1118,8 +1118,11 @@ impl Db {
         Ok(count)
     }
 
-    const INCOMPLETE_CONDITION: &str = "(thumbnail_path IS NULL OR thumbnail_path = '' \
-        OR chapter_thumbnails = '' OR chapter_thumbnails = '[]')";
+    /// 起動時の自動補完の対象条件。
+    /// チャプター欠落は「生成を試みても作れない動画（破損など）」が含まれるため、
+    /// ここでは対象にしない（毎回リトライし続けてしまう）。
+    /// チャプターの補完は明示的な「サムネイル生成」操作（needs_thumbnails）で行う。
+    const INCOMPLETE_CONDITION: &str = "(thumbnail_path IS NULL OR thumbnail_path = '')";
 
     pub fn get_incomplete_thumbnails_count(&self) -> Result<i64, String> {
         let conn = self.lock()?;
