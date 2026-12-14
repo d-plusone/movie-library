@@ -199,6 +199,12 @@ async fn generate_thumbnails_batch(
             for (video, result) in chunk.iter().zip(chunk_results) {
                 match result {
                     Ok(generated) => {
+                        thumbnail::emit_thumbnail_updated(
+                            handle,
+                            video.id,
+                            Some(&generated.main_thumbnail),
+                            Some(&generated.chapter_thumbnails),
+                        );
                         results.push(generated);
                         processed += 1;
                         emit_progress(
@@ -250,11 +256,13 @@ async fn regenerate_main_thumbnail_at(
         .get_video(video_id)?
         .ok_or_else(|| "Video not found".to_string())?;
     let output_path = thumbnail::main_thumbnail_path(shared, video_id);
+    // メインサムネイルは指定位置どおりのフレームを使う（キーフレームへの丸めはしない）
     thumbnail::generate_single_thumbnail(
         shared,
         Path::new(&video.path),
         &output_path,
         timestamp,
+        false,
     )
     .await?;
     shared.db.update_thumbnail_fields(
@@ -353,11 +361,12 @@ pub async fn capture_frame(
             .collect();
         let ts_label = format!("{timestamp:.1}").replace('.', "_");
         let output_path = resolved_dir.join(format!("{safe_base}_{ts_label}.png"));
+        let resolved_input = crate::path_resolver::resolve_path(std::path::Path::new(&video_path));
         let args: Vec<String> = vec![
             "-ss".to_string(),
             format!("{timestamp:.3}"),
             "-i".to_string(),
-            video_path.clone(),
+            resolved_input.to_string_lossy().to_string(),
             "-frames:v".to_string(),
             "1".to_string(),
             "-f".to_string(),
@@ -660,7 +669,7 @@ pub async fn rescan_all_videos(
     } else {
         (
             format!(
-                "再スキャンが完了しました ({}）。サムネイル生成を開始します",
+                "再スキャンが完了しました ({}）。不足しているサムネイルを生成します",
                 rescan_details.join(", ")
             ),
             if result.total_errors > 0 {
@@ -676,12 +685,13 @@ pub async fn rescan_all_videos(
         ProgressEvent::done(message, toast_type),
     );
 
-    match state.shared.db.video_count() {
+    // 変更のない動画のサムネイルは再スキャンで保持されるため、不足分だけを生成する
+    match state.shared.db.get_videos_without_thumbnails_count() {
         Ok(total_videos) => {
             let thumbnail_results = generate_thumbnails_batch(
                 &state.shared,
                 &app,
-                ThumbFetch::All,
+                ThumbFetch::Missing,
                 "自動サムネイル生成",
                 total_videos,
             )
@@ -849,6 +859,12 @@ pub async fn regenerate_thumbnails_for_videos(
         let chunk_results = join_all(futures).await;
         for (video, result) in chunk.iter().zip(chunk_results) {
             if let Ok(generated) = result {
+                thumbnail::emit_thumbnail_updated(
+                    &app,
+                    video.id,
+                    Some(&generated.main_thumbnail),
+                    Some(&generated.chapter_thumbnails),
+                );
                 results.push(generated);
             } else {
                 eprintln!("Error regenerating selected thumbnail: {}", video.path);
@@ -933,7 +949,13 @@ pub async fn generate_incomplete_thumbnails(
             let chunk_results = join_all(futures).await;
             for (video, result) in chunk.iter().zip(chunk_results) {
                 let message = match result {
-                    Ok(_) => {
+                    Ok(generated_result) => {
+                        thumbnail::emit_thumbnail_updated(
+                            &app,
+                            video.id,
+                            Some(&generated_result.main_thumbnail),
+                            Some(&generated_result.chapter_thumbnails),
+                        );
                         generated += 1;
                         format!("サムネイル補完完了: {}", video.filename)
                     }
@@ -1052,7 +1074,13 @@ pub async fn repair_thumbnail(
             duration: video.duration,
         };
         match thumbnail::generate_thumbnails(&state.shared, &record).await {
-            Ok(_) => {
+            Ok(repaired) => {
+                thumbnail::emit_thumbnail_updated(
+                    &app,
+                    video.id,
+                    Some(&repaired.main_thumbnail),
+                    Some(&repaired.chapter_thumbnails),
+                );
                 emit_progress(
                     &app,
                     "thumbnail-progress",
@@ -1115,11 +1143,13 @@ pub async fn generate_preview_thumbnail(
         "movie-library-preview-{}-{millis}-{counter:x}.jpg",
         std::process::id()
     ));
+    // シークバーのプレビューは最寄りキーフレームで十分（長い GOP の動画でも高速）
     thumbnail::generate_single_thumbnail(
         &state.shared,
         Path::new(&video_path),
         &preview_path,
         timestamp,
+        true,
     )
     .await?;
     Ok(preview_path.to_string_lossy().to_string())
@@ -1173,6 +1203,14 @@ pub async fn regenerate_main_thumbnail(
     );
     match regenerate_main_thumbnail_at(&state.shared, video_id, timestamp).await {
         Ok(result) => {
+            if let Some(video) = &result {
+                thumbnail::emit_thumbnail_updated(
+                    &app,
+                    video.id,
+                    video.thumbnail_path.as_deref(),
+                    video.chapter_thumbnails.as_deref(),
+                );
+            }
             emit_progress(
                 &app,
                 "thumbnail-progress",
@@ -1214,6 +1252,14 @@ pub async fn regenerate_main_thumbnail_with_timestamp(
     );
     match regenerate_main_thumbnail_at(&state.shared, video_id, timestamp).await {
         Ok(result) => {
+            if let Some(video) = &result {
+                thumbnail::emit_thumbnail_updated(
+                    &app,
+                    video.id,
+                    video.thumbnail_path.as_deref(),
+                    video.chapter_thumbnails.as_deref(),
+                );
+            }
             emit_progress(
                 &app,
                 "thumbnail-progress",

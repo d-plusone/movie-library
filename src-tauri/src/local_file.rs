@@ -221,7 +221,8 @@ pub fn serve_local_file(
         Ok(p) => p,
         Err(()) => return simple_response(StatusCode::BAD_REQUEST),
     };
-    let lexical_path = PathBuf::from(&file_path_str);
+    // DB 側の表記（NFC など）と実体の表記（NFD など）が違っても読めるよう解決する
+    let lexical_path = crate::path_resolver::resolve_path(Path::new(&file_path_str));
 
     let roots = allowed_roots(db, thumbnails_dir, preview_temp_dir);
     // 実パス（symlink 解決後）も許可ルート配下であることを確認する

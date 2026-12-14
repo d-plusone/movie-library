@@ -349,6 +349,7 @@ where
     F: Fn(Option<f64>) + Send + Sync + 'static,
 {
     validate_output_extension(output_path)?;
+    let input_path = &crate::path_resolver::resolve_path(input_path);
     let temporary_path = unique_temp_path(output_path);
     let args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -407,6 +408,7 @@ where
     F: Fn(Option<f64>) + Send + Sync + 'static,
 {
     validate_output_extension(output_path)?;
+    let input_path = &crate::path_resolver::resolve_path(input_path);
     let temporary_path = unique_temp_path(output_path);
     let args: Vec<String> = vec![
         "-hide_banner".into(),

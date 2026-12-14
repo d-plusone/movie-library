@@ -40,6 +40,8 @@ pub fn files_are_identical_with_progress<F>(path_a: &Path, path_b: &Path, mut on
 where
     F: FnMut(f64),
 {
+    let path_a = &crate::path_resolver::resolve_path(path_a);
+    let path_b = &crate::path_resolver::resolve_path(path_b);
     let mut file_a = match std::fs::File::open(path_a) {
         Ok(f) => f,
         Err(_) => return false,
@@ -198,6 +200,8 @@ pub fn move_to_trash_smart(file_path: &Path, mounts: &[MountEntry]) -> Result<()
 }
 
 pub fn calculate_partial_hash(file_path: &Path) -> Result<String, String> {
+    let resolved = crate::path_resolver::resolve_path(file_path);
+    let file_path = resolved.as_path();
     let mut hasher = md5::Md5::new();
     let file_size = std::fs::metadata(file_path)
         .map_err(|e| e.to_string())?

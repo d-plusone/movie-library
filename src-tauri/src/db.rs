@@ -143,6 +143,8 @@ pub struct VideoScanComparisonRecord {
     pub fps: i64,
     pub codec: String,
     pub modified_at: String,
+    pub thumbnail_path: Option<String>,
+    pub chapter_thumbnails: Vec<ChapterThumbnail>,
 }
 
 #[derive(Debug, Clone)]
@@ -634,6 +636,39 @@ impl Db {
         }
     }
 
+    /// 動画のパス表記を実ファイルの表記へ置き換える（Unicode 正規化形の揺れを修復）。
+    pub fn update_video_path(&self, id: i64, new_path: &str) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE videos SET path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_path, now_iso(), id],
+        )
+        .map_err(|e| format!("動画パスの更新に失敗しました: {e}"))?;
+        Ok(())
+    }
+
+    /// NFC 正規化したパスキーで動画を探す（表記揺れのフォールバック用）。
+    pub fn find_video_id_by_path_key(&self, key: &str) -> Result<Option<(i64, String)>, String> {
+        const PAGE_SIZE: i64 = 500;
+        let mut after_id = 0i64;
+        loop {
+            let page = self.get_videos_for_scan_comparison_page(PAGE_SIZE, after_id)?;
+            if page.is_empty() {
+                break;
+            }
+            for video in &page {
+                if crate::path_resolver::path_key(&video.path) == key {
+                    return Ok(Some((video.id, video.path.clone())));
+                }
+            }
+            after_id = page.last().unwrap().id;
+            if (page.len() as i64) < PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
     pub fn remove_video_by_path(&self, path: &str) -> bool {
         match self.lock() {
             Ok(conn) => conn
@@ -880,13 +915,16 @@ impl Db {
         after_id: i64,
     ) -> Result<Vec<VideoScanComparisonRecord>, String> {
         let conn = self.lock()?;
-        let sql = "SELECT id, path, title, duration, size, width, height, fps, codec, modified_at \
+        let sql =
+            "SELECT id, path, title, duration, size, width, height, fps, codec, modified_at, \
+                   thumbnail_path, chapter_thumbnails \
                    FROM videos WHERE (?1 = 0 OR id > ?1) ORDER BY id ASC LIMIT ?2";
         let mut stmt = conn
             .prepare(sql)
             .map_err(|e| format!("動画の取得に失敗しました: {e}"))?;
         let rows = stmt
             .query_map(params![after_id, limit], |row| {
+                let chapter_raw: String = row.get(11).unwrap_or_default();
                 Ok(VideoScanComparisonRecord {
                     id: row.get(0)?,
                     path: row.get(1)?,
@@ -902,6 +940,8 @@ impl Db {
                         .ok()
                         .and_then(|v| canonicalize_date_value(&v))
                         .unwrap_or_else(now_iso),
+                    thumbnail_path: row.get(10)?,
+                    chapter_thumbnails: safe_parse_chapter_thumbnails(&chapter_raw),
                 })
             })
             .map_err(|e| format!("動画の取得に失敗しました: {e}"))?;
@@ -1778,6 +1818,30 @@ mod tests {
         assert!(db.remove_directory("/lib").unwrap());
         assert_eq!(db.video_count().unwrap(), 0);
         assert!(db.get_directories().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_comparison_page_includes_thumbnails() {
+        let (db, dir) = test_db();
+        let id = db.add_video(&sample_video("/lib/a.mp4")).unwrap();
+        let chapters = vec![ChapterThumbnail {
+            path: "/thumbs/a_chapter_0.jpg".to_string(),
+            timestamp: 12.0,
+            index: Some(0),
+        }];
+        assert!(db.update_thumbnail_fields(id, Some("/thumbs/a_main.jpg"), Some(&chapters)));
+        let page = db.get_videos_for_scan_comparison_page(10, 0).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(
+            page[0].thumbnail_path.as_deref(),
+            Some("/thumbs/a_main.jpg")
+        );
+        assert_eq!(page[0].chapter_thumbnails.len(), 1);
+        assert_eq!(
+            page[0].chapter_thumbnails[0].path,
+            "/thumbs/a_chapter_0.jpg"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

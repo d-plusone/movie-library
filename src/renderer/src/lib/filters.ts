@@ -89,9 +89,10 @@ function matchesCommonFilters(
 
   if (availableDirectoryCount > 0) {
     if (state.directories.length === 0) return false;
-    const normalizedVideoPath = video.path.replace(/\\/g, "/");
+    // macOS では同じ名前が NFC/NFD の両表記で返ることがあるため正規化して比較する
+    const normalizedVideoPath = video.path.replace(/\\/g, "/").normalize("NFC");
     const matched = state.directories.some((dir) => {
-      const normalizedDir = dir.replace(/\\/g, "/");
+      const normalizedDir = dir.replace(/\\/g, "/").normalize("NFC");
       const dirWithSlash = normalizedDir.endsWith("/")
         ? normalizedDir
         : `${normalizedDir}/`;

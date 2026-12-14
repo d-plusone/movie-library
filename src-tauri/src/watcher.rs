@@ -160,7 +160,9 @@ impl WatcherService {
     }
 
     pub async fn is_directory_accessible(&self, dir_path: &Path) -> bool {
-        match tokio::time::timeout(FS_CHECK_TIMEOUT, tokio::fs::metadata(dir_path)).await {
+        // DB と FS で Unicode 正規化形が違っても判定できるよう実在表記へ解決する
+        let resolved = crate::path_resolver::resolve_path(dir_path);
+        match tokio::time::timeout(FS_CHECK_TIMEOUT, tokio::fs::metadata(&resolved)).await {
             Ok(Ok(_)) => true,
             _ => false,
         }
@@ -638,6 +640,8 @@ impl WatcherService {
             }
         }
         let sender = self.event_sender.clone();
+        // 監視対象は実在する表記へ解決する（DB とファイルシステムで Unicode 正規化形が違う場合がある）
+        let watch_path = crate::path_resolver::resolve_path(Path::new(directory_path));
         let mut watcher = match notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
             let Ok(event) = res else { return };
             for path in &event.paths {
@@ -664,7 +668,7 @@ impl WatcherService {
                 return;
             }
         };
-        if let Err(e) = watcher.watch(Path::new(directory_path), RecursiveMode::Recursive) {
+        if let Err(e) = watcher.watch(&watch_path, RecursiveMode::Recursive) {
             eprintln!("Failed to watch {directory_path}: {e}");
             return;
         }
@@ -776,13 +780,24 @@ impl WatcherService {
                         let generated =
                             thumbnail::generate_thumbnails(&self.shared, &record).await;
                         match generated {
-                            Ok(_) => self.emit_progress(
-                                "thumbnail-progress",
-                                ProgressEvent::done(
-                                    format!("サムネイル生成が完了しました: {}", video.filename),
-                                    "success",
-                                ),
-                            ),
+                            Ok(generated_result) => {
+                                thumbnail::emit_thumbnail_updated(
+                                    &self.handle,
+                                    video.id,
+                                    Some(&generated_result.main_thumbnail),
+                                    Some(&generated_result.chapter_thumbnails),
+                                );
+                                self.emit_progress(
+                                    "thumbnail-progress",
+                                    ProgressEvent::done(
+                                        format!(
+                                            "サムネイル生成が完了しました: {}",
+                                            video.filename
+                                        ),
+                                        "success",
+                                    ),
+                                )
+                            }
                             Err(error) => {
                                 eprintln!(
                                     "Error generating thumbnails for {}: {error}",

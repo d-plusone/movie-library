@@ -117,6 +117,19 @@ pub enum ProgressEvent {
     },
 }
 
+/// 1 動画分のサムネイル生成完了を renderer へ即時反映するためのイベント
+/// （`thumbnail-updated` チャネル）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbnailUpdatedEvent {
+    pub video_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter_thumbnails: Option<Vec<ChapterThumbnail>>,
+    pub updated_at: String,
+}
+
 impl ProgressEvent {
     pub fn progress_file(
         current: i64,

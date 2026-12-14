@@ -10,6 +10,7 @@ mod local_file;
 mod media_parsers;
 mod models;
 mod network_mount;
+mod path_resolver;
 mod playback;
 mod remux;
 mod scanner;

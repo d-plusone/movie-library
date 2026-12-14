@@ -119,6 +119,14 @@ export interface ThumbnailInfo {
   label: string;
 }
 
+/** 1 動画分のサムネイル生成完了通知（thumbnail-updated イベント） */
+export interface ThumbnailUpdatedEvent {
+  videoId: number;
+  thumbnailPath?: string;
+  chapterThumbnails?: ChapterThumbnail[];
+  updatedAt: string;
+}
+
 export interface ThumbnailSettings {
   quality?: number;
   width?: number;

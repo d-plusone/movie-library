@@ -11,6 +11,7 @@ use crate::ffmpeg;
 use crate::media_parsers;
 use crate::models::{FfprobeMetadata, ScanError};
 use crate::network_mount;
+use crate::path_resolver::path_key;
 use crate::state::Shared;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -87,8 +88,11 @@ fn is_skipped_entry_name(name: &str) -> bool {
 }
 
 pub struct ScanState {
+    /// キーは [`crate::path_resolver::path_key`]（NFC 正規化したパス）。
+    /// DB の表記とファイルシステムの表記が Unicode 正規化形だけ違う場合でも同一とみなす。
     pub existing_videos: HashMap<String, VideoScanComparisonRecord>,
-    pub problematic_paths: HashSet<String>,
+    /// 再処理が必要な動画。開けるよう実ファイル側のパスを保持する。
+    pub problematic_paths: HashSet<PathBuf>,
     pub all_current_files: Vec<WalkedFile>,
     pub deleted_paths: Vec<String>,
 }
@@ -206,6 +210,8 @@ pub async fn collect_scan_state(
     let mut discovered_total = 0usize;
 
     for dir in directories {
+        // 登録ディレクトリの表記と実体が違う場合（Unicode 正規化形など）も解決して走査する
+        let dir = &crate::path_resolver::resolve_path(dir);
         // アクセス可否（タイムアウトなしの単純チェック。NAS 切断時はここで失敗する）
         match tokio::fs::metadata(dir).await {
             Ok(_) => {
@@ -258,14 +264,15 @@ pub async fn collect_scan_state(
         }
     }
 
-    let current_file_paths: HashSet<String> = all_current_files
+    // NFC キー → 実ファイルパス（表記の揺れを吸収する）
+    let current_files: HashMap<String, PathBuf> = all_current_files
         .iter()
-        .map(|f| f.path.to_string_lossy().to_string())
+        .map(|f| (path_key(&f.path.to_string_lossy()), f.path.clone()))
         .collect();
 
     let mut deleted_paths: Vec<String> = Vec::new();
     let mut existing_videos: HashMap<String, VideoScanComparisonRecord> = HashMap::new();
-    let mut problematic_paths: HashSet<String> = HashSet::new();
+    let mut problematic_paths: HashSet<PathBuf> = HashSet::new();
 
     const PAGE_SIZE: i64 = 500;
     let mut after_id = 0i64;
@@ -284,11 +291,12 @@ pub async fn collect_scan_state(
             break;
         }
         for existing in &page {
-            if current_file_paths.contains(&existing.path) {
+            let key = path_key(&existing.path);
+            if let Some(fs_path) = current_files.get(&key) {
                 if is_video_problematic(existing) {
-                    problematic_paths.insert(existing.path.clone());
+                    problematic_paths.insert(fs_path.clone());
                 }
-                existing_videos.insert(existing.path.clone(), existing.clone());
+                existing_videos.insert(key, existing.clone());
                 continue;
             }
             let under_failed = failed_subdirs
@@ -333,7 +341,9 @@ pub async fn get_video_metadata(shared: &Arc<Shared>, file_path: &Path) -> Resul
     ]
     .iter()
     .map(|s| s.to_string())
-    .chain(std::iter::once(file_path.to_string_lossy().to_string()))
+    .chain(std::iter::once(
+        crate::path_resolver::resolve_path(file_path).to_string_lossy().to_string(),
+    ))
     .collect();
     let stdout = ffmpeg::run_capture(&ffprobe, &args).await?;
     serde_json::from_str::<FfprobeMetadata>(&stdout)
@@ -353,7 +363,7 @@ pub async fn preview_scan(
     let mut total_updated = 0i64;
 
     for walked in &state.all_current_files {
-        let key = walked.path.to_string_lossy().to_string();
+        let key = path_key(&walked.path.to_string_lossy());
         let Some(existing) = state.existing_videos.get(&key) else {
             total_new += 1;
             already_counted.insert(key);
@@ -370,7 +380,7 @@ pub async fn preview_scan(
     let total_reprocessed = state
         .problematic_paths
         .iter()
-        .filter(|p| !already_counted.contains(*p))
+        .filter(|p| !already_counted.contains(&path_key(&p.to_string_lossy())))
         .count() as i64;
 
     crate::models::ScanPreviewResult {
@@ -413,7 +423,7 @@ where
     .await;
     result.deleted_videos.extend(state.deleted_paths.iter().cloned());
 
-    let problematic_videos: Vec<String> = state.problematic_paths.iter().cloned().collect();
+    let problematic_videos: Vec<PathBuf> = state.problematic_paths.iter().cloned().collect();
     let total_files = (state.all_current_files.len() + problematic_videos.len()) as i64;
     let mut processed_count = 0i64;
     let mut already_processed: HashSet<String> = HashSet::new();
@@ -423,8 +433,18 @@ where
     let mut queue: Vec<(PathBuf, Option<VideoScanComparisonRecord>)> = Vec::new();
     let mut unchanged_count = 0i64;
     for walked in &state.all_current_files {
-        let key = walked.path.to_string_lossy().to_string();
+        let key = path_key(&walked.path.to_string_lossy());
         let existing = state.existing_videos.get(&key).cloned();
+        // DB の表記と実ファイルの表記が正規化形だけ違う場合は、DB 側を実体に合わせる。
+        // これをしないと以後のパス検索（監視・サムネイル生成）が外れて重複行が生まれる。
+        if let Some(record) = &existing {
+            let fs_path = walked.path.to_string_lossy();
+            if record.path != fs_path {
+                if let Err(e) = shared.db.update_video_path(record.id, &fs_path) {
+                    eprintln!("Failed to normalize video path {}: {e}", record.path);
+                }
+            }
+        }
         let needs_process = match &existing {
             None => true,
             Some(existing_video) => {
@@ -471,7 +491,7 @@ where
             Ok((path, existing, processed)) => {
                 processed_count += 1;
                 on_progress(processed_count, total_files, basename_of(&path));
-                let key = path.to_string_lossy().to_string();
+                let key = path_key(&path.to_string_lossy());
                 match processed {
                     Ok(Some(video)) => {
                         if existing.is_none() {
@@ -507,21 +527,21 @@ where
     }
 
     for problematic_path in problematic_videos {
-        if already_processed.contains(&problematic_path) {
+        let key = path_key(&problematic_path.to_string_lossy());
+        if already_processed.contains(&key) {
             continue;
         }
         processed_count += 1;
-        let path_buf = PathBuf::from(&problematic_path);
-        let basename = basename_of(&path_buf);
+        let basename = basename_of(&problematic_path);
         on_progress(processed_count, total_files, format!("再処理: {basename}"));
-        let existing = state.existing_videos.get(&problematic_path);
-        match process_file(shared, &path_buf, true, existing).await {
+        let existing = state.existing_videos.get(&key);
+        match process_file(shared, &problematic_path, true, existing).await {
             Ok(Some(video)) => result.reprocessed_videos.push(video),
             Ok(None) => {}
             Err(error) => {
-                eprintln!("Error reprocessing video: {problematic_path}: {error}");
+                eprintln!("Error reprocessing video: {}: {error}", problematic_path.display());
                 result.errors.push(ScanError {
-                    file_path: problematic_path.clone(),
+                    file_path: problematic_path.to_string_lossy().to_string(),
                     error,
                     error_code: None,
                     timestamp: crate::db::now_iso(),
@@ -578,8 +598,16 @@ where
             let path = state.all_current_files[next].path.clone();
             let existing = state
                 .existing_videos
-                .get(&path.to_string_lossy().to_string())
+                .get(&path_key(&path.to_string_lossy()))
                 .cloned();
+            if let Some(record) = &existing {
+                let fs_path = path.to_string_lossy();
+                if record.path != fs_path {
+                    if let Err(e) = shared.db.update_video_path(record.id, &fs_path) {
+                        eprintln!("Failed to normalize video path {}: {e}", record.path);
+                    }
+                }
+            }
             let shared_clone = shared.clone();
             join_set.spawn(async move {
                 let processed = process_file(&shared_clone, &path, true, existing.as_ref()).await;
@@ -668,11 +696,21 @@ pub async fn process_file(
     // 既存レコード（呼び出し側のヒントがあればそれを使い、無ければ DB から引く）
     let existing_record = match existing_hint {
         Some(record) => Some(record.clone()),
-        None => shared
-            .db
-            .get_video_by_path(&file_path.to_string_lossy())
-            .map_err(|e| e)?
-            .map(|v| VideoScanComparisonRecord {
+        None => {
+            let fs_path = file_path.to_string_lossy().to_string();
+            let mut found = shared.db.get_video_by_path(&fs_path).map_err(|e| e)?;
+            if found.is_none() && !fs_path.is_ascii() {
+                // 正規化形の違いで見つからない場合: キー一致の行を探し、パスを実体に合わせる
+                if let Some((id, _db_path)) = shared
+                    .db
+                    .find_video_id_by_path_key(&path_key(&fs_path))
+                    .map_err(|e| e)?
+                {
+                    shared.db.update_video_path(id, &fs_path).map_err(|e| e)?;
+                    found = shared.db.get_video_by_path(&fs_path).map_err(|e| e)?;
+                }
+            }
+            found.map(|v| VideoScanComparisonRecord {
                 id: v.id,
                 path: v.path.clone(),
                 title: v.title.clone(),
@@ -683,7 +721,10 @@ pub async fn process_file(
                 fps: v.fps.unwrap_or(0),
                 codec: v.codec.unwrap_or_default(),
                 modified_at: v.modified_at.clone().unwrap_or_default(),
-            }),
+                thumbnail_path: v.thumbnail_path.clone(),
+                chapter_thumbnails: v.chapter_thumbnails.clone().unwrap_or_default(),
+            })
+        }
     };
 
     if !force_reprocess {
@@ -743,6 +784,17 @@ pub async fn process_file(
     let modified_iso = systemtime_to_iso(mtime);
     let now = crate::db::now_iso();
 
+    // ファイルの更新時刻が変わっていない場合は中身も同じなので、既存サムネイルを保持する
+    // （全動画再スキャンで全サムネイルを作り直さないため）。
+    let preserved_thumbnails = existing_record
+        .as_ref()
+        .filter(|existing| iso_to_millis(&existing.modified_at).unwrap_or(0) == mtime_ms);
+    let preserved_thumbnail_path = preserved_thumbnails
+        .and_then(|existing| existing.thumbnail_path.clone())
+        .filter(|path| !path.is_empty());
+    let preserved_chapter_thumbnails = preserved_thumbnails
+        .map(|existing| existing.chapter_thumbnails.clone());
+
     let data = VideoCreateData {
         path: file_path.to_string_lossy().to_string(),
         filename: file_name.clone(),
@@ -756,8 +808,8 @@ pub async fn process_file(
         bitrate: Some(bitrate),
         created_at: Some(created_iso.clone()),
         modified_at: Some(modified_iso.clone()),
-        thumbnail_path: None,
-        chapter_thumbnails: None,
+        thumbnail_path: preserved_thumbnail_path,
+        chapter_thumbnails: preserved_chapter_thumbnails,
     };
     let video_id = shared
         .db
@@ -836,6 +888,8 @@ mod tests {
             fps: 30,
             codec: "h264".to_string(),
             modified_at: "2025-01-01T00:00:00.000Z".to_string(),
+            thumbnail_path: None,
+            chapter_thumbnails: Vec::new(),
         };
         assert!(!is_video_problematic(&good));
         let mut bad = good.clone();
@@ -844,5 +898,37 @@ mod tests {
         let mut bad2 = good.clone();
         bad2.codec = "unknown".to_string();
         assert!(is_video_problematic(&bad2));
+    }
+}
+
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn probe_real_library_scan() {
+        let data_dir = std::path::PathBuf::from(
+            "/private/var/folders/w8/7ct2y_4d69q9qrgksk_xp6vh0000gn/T/opencode/ml-realscan2",
+        );
+        let db = std::sync::Arc::new(crate::db::Db::open(&data_dir.join("movie-library.db")).unwrap());
+        let shared = crate::state::Shared::new(db.clone(), data_dir.clone(), None, None);
+        let dirs: Vec<PathBuf> = db
+            .get_directories()
+            .unwrap()
+            .into_iter()
+            .map(|d| PathBuf::from(d.path))
+            .filter(|p| p.exists())
+            .collect();
+        let result = tauri::async_runtime::block_on(comprehensive_scan(&shared, &dirs, None, |_, _, _| {}));
+        eprintln!(
+            "scan: new={} updated={} reprocessed={} deleted={} errors={}",
+            result.new_videos.len(), result.updated_videos.len(),
+            result.reprocessed_videos.len(), result.deleted_videos.len(), result.errors.len()
+        );
+        for e in &result.errors {
+            eprintln!("SCAN-ERROR: {} :: {}", e.file_path, e.error);
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

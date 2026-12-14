@@ -18,6 +18,7 @@ import type {
   OperationProgress,
   ProgressEvent,
   ThumbnailSettings,
+  ThumbnailUpdatedEvent,
   VideoUpdateData,
 } from "../../../types/types";
 
@@ -111,6 +112,9 @@ const rescanProgressListeners = createListenerPair<ProgressEvent>(
 );
 const thumbnailProgressListeners = createListenerPair<ProgressEvent>(
   "thumbnail-progress",
+);
+const thumbnailUpdatedListeners = createListenerPair<ThumbnailUpdatedEvent>(
+  "thumbnail-updated",
 );
 const directoryStatusListeners = createListenerPair<DirectoryStatus>(
   "directory-status-changed",
@@ -286,6 +290,12 @@ const backendAPI: BackendAPI = {
   },
   offThumbnailProgress: (callback: (data: ProgressEvent) => void) => {
     thumbnailProgressListeners.off(callback);
+  },
+  onThumbnailUpdated: (callback: (data: ThumbnailUpdatedEvent) => void) => {
+    thumbnailUpdatedListeners.on(callback);
+  },
+  offThumbnailUpdated: (callback: (data: ThumbnailUpdatedEvent) => void) => {
+    thumbnailUpdatedListeners.off(callback);
   },
   onVideoAdded: (callback: (filePath: string) => void) => {
     videoAddedListeners.on(callback);

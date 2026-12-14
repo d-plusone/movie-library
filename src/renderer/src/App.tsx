@@ -29,7 +29,7 @@ import { TagEditDialog } from "./components/TagEditDialog";
 import { Toasts } from "./components/Toasts";
 import { ProgressOverlay } from "./components/ProgressOverlay";
 import { VideoArea } from "./components/VideoArea";
-import type { DirectoryStatus, Video } from "./types";
+import type { DirectoryStatus, ThumbnailUpdatedEvent, Video } from "./types";
 
 /** グリッドの 1 行あたり表示数を測定する（旧 calculateVideosPerRow の移植） */
 function measureVideosPerRow(container: HTMLDivElement): number {
@@ -169,6 +169,43 @@ function Shell() {
     return () => {
       window.backendAPI.offVideoAdded(onVideoAdded);
       window.backendAPI.offVideoRemoved(onVideoRemoved);
+    };
+  }, [qc]);
+
+  // サムネイル生成完了イベントを動画一覧キャッシュへ即時反映する。
+  // 一括生成中は高頻度で届くため、短い間隔でまとめて 1 回の更新にする。
+  useEffect(() => {
+    const pending = new Map<number, ThumbnailUpdatedEvent>();
+    let flushTimer: number | null = null;
+    const flush = (): void => {
+      flushTimer = null;
+      if (pending.size === 0) return;
+      const events = new Map(pending);
+      pending.clear();
+      qc.setQueryData<Video[]>(queryKeys.videos, (current) => {
+        if (!current) return current;
+        return current.map((video) => {
+          const event = events.get(video.id);
+          if (event === undefined) return video;
+          return {
+            ...video,
+            thumbnailPath: event.thumbnailPath ?? video.thumbnailPath,
+            chapterThumbnails: event.chapterThumbnails ?? video.chapterThumbnails,
+            updatedAt: event.updatedAt,
+          };
+        });
+      });
+    };
+    const onThumbnailUpdated = (data: ThumbnailUpdatedEvent): void => {
+      pending.set(data.videoId, data);
+      if (flushTimer === null) {
+        flushTimer = window.setTimeout(flush, 120);
+      }
+    };
+    window.backendAPI.onThumbnailUpdated(onThumbnailUpdated);
+    return () => {
+      window.backendAPI.offThumbnailUpdated(onThumbnailUpdated);
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
     };
   }, [qc]);
 

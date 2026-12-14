@@ -32,6 +32,7 @@ import type {
   Tag,
   ThumbnailResult,
   ThumbnailSettings,
+  ThumbnailUpdatedEvent,
   Video,
   VideoUpdateData,
 } from "./types";
@@ -151,6 +152,9 @@ export interface BackendAPI {
   offRescanProgress(callback: (data: ProgressEvent) => void): void;
   onThumbnailProgress(callback: (data: ProgressEvent) => void): void;
   offThumbnailProgress(callback: (data: ProgressEvent) => void): void;
+  /** 1 動画分のサムネイル生成・更新が完了した（一括生成中も逐次届く） */
+  onThumbnailUpdated(callback: (data: ThumbnailUpdatedEvent) => void): void;
+  offThumbnailUpdated(callback: (data: ThumbnailUpdatedEvent) => void): void;
   onDuplicateSearchProgress(
     callback: (data: DuplicateSearchProgress) => void,
   ): void;

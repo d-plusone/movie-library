@@ -5,11 +5,14 @@
 
 use crate::db::{safe_parse_chapter_thumbnails, ThumbnailGenerationRecord, VideoScanRecord};
 use crate::ffmpeg;
-use crate::models::{ChapterThumbnail, CleanupThumbnailsResult, ThumbnailResult};
+use crate::models::{
+    ChapterThumbnail, CleanupThumbnailsResult, ThumbnailResult, ThumbnailUpdatedEvent,
+};
 use crate::state::Shared;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tauri::{AppHandle, Emitter};
 
 /// クリーンアップ対象から除外する「直近に書き込まれたファイル」の猶予期間（5 分）。
 /// サムネイル生成はファイル書き込み後に DB 更新を行うため、その間にクリーンアップが
@@ -50,11 +53,34 @@ pub fn ensure_thumbnails_directory(shared: &Shared) {
     let _ = std::fs::create_dir_all(&shared.thumbnails_dir);
 }
 
+/// サムネイル生成結果を renderer の動画一覧へ即時反映するイベントを送る。
+/// 一括生成中でも 1 本終わるごとにカードへ画像が表示されるようにする。
+pub fn emit_thumbnail_updated(
+    handle: &AppHandle,
+    video_id: i64,
+    thumbnail_path: Option<&str>,
+    chapter_thumbnails: Option<&[ChapterThumbnail]>,
+) {
+    let _ = handle.emit(
+        "thumbnail-updated",
+        ThumbnailUpdatedEvent {
+            video_id,
+            thumbnail_path: thumbnail_path.map(|p| p.to_string()),
+            chapter_thumbnails: chapter_thumbnails.map(|c| c.to_vec()),
+            updated_at: crate::db::now_iso(),
+        },
+    );
+}
+
+/// 1 枚のサムネイルを生成する。
+/// `fast_seek` が true のときは `-skip_frame nokey` を付け、最寄りのキーフレームだけを
+/// デコードする（チャプター/プレビュー用。長い GOP の 4K 動画でも大幅に高速）。
 pub async fn generate_single_thumbnail(
     shared: &Arc<Shared>,
     video_path: &Path,
     output_path: &Path,
     timestamp: f64,
+    fast_seek: bool,
 ) -> Result<String, String> {
     let ffmpeg_path = ffmpeg::get_ffmpeg_path(shared)
         .ok_or_else(|| "FFmpeg binary not found".to_string())?;
@@ -76,11 +102,18 @@ pub async fn generate_single_thumbnail(
     let filter = format!(
         "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
     );
-    let args: Vec<String> = vec![
+    let input_path = crate::path_resolver::resolve_path(video_path);
+    let mut args: Vec<String> = vec![
         "-ss".to_string(),
         formatted_timestamp,
+    ];
+    if fast_seek {
+        args.push("-skip_frame".to_string());
+        args.push("nokey".to_string());
+    }
+    args.extend([
         "-i".to_string(),
-        video_path.to_string_lossy().to_string(),
+        input_path.to_string_lossy().to_string(),
         "-threads".to_string(),
         threads.to_string(),
         "-vframes".to_string(),
@@ -93,7 +126,7 @@ pub async fn generate_single_thumbnail(
         "image2".to_string(),
         "-y".to_string(),
         output_path.to_string_lossy().to_string(),
-    ];
+    ]);
 
     let _permit = shared
         .ffmpeg_semaphore
@@ -118,7 +151,8 @@ pub async fn generate_thumbnails<T: ThumbnailTarget>(
 
     let main_thumbnail_path = shared.thumbnails_dir.join(format!("{video_id}_main.jpg"));
     let main_timestamp = duration * 0.05;
-    generate_single_thumbnail(shared, &video_path, &main_thumbnail_path, main_timestamp).await?;
+    generate_single_thumbnail(shared, &video_path, &main_thumbnail_path, main_timestamp, false)
+        .await?;
 
     let ratios: [(f64, usize); 5] = [(0.20, 0), (0.35, 1), (0.50, 2), (0.65, 3), (0.80, 4)];
     let mut futures = Vec::new();
@@ -129,8 +163,14 @@ pub async fn generate_thumbnails<T: ThumbnailTarget>(
         let timestamp = duration * ratio;
         futures.push(async move {
             let result =
-                generate_single_thumbnail(&shared_clone, &video_path_clone, &chapter_path, timestamp)
-                    .await;
+                generate_single_thumbnail(
+                    &shared_clone,
+                    &video_path_clone,
+                    &chapter_path,
+                    timestamp,
+                    true,
+                )
+                .await;
             match result {
                 Ok(_) => Some(ChapterThumbnail {
                     path: chapter_path.to_string_lossy().to_string(),
@@ -238,3 +278,4 @@ pub fn cleanup_thumbnails(shared: &Arc<Shared>) -> Result<CleanupThumbnailsResul
         total_size,
     })
 }
+
