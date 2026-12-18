@@ -108,7 +108,8 @@ fn basename_of(path: &Path) -> String {
 /// - ディレクトリの読み取りに失敗した場合は failedDirs に記録する
 ///   （呼び出し側はこの配下を削除判定から除外する）
 /// - 実体の重複訪問（シンボリックリンクの循環）は canonical path で防止する
-/// - on_progress には発見したファイル数が定期的に渡される（NAS での長時間走査の可視化用）
+/// - on_progress には発見した動画ファイル数が定期的に渡される（NAS での長時間走査の可視化用）。
+///   登録済み動画数を分母にした進捗と尺度を揃えるため、動画以外のファイルは数えない
 pub fn get_all_files_with_progress<F>(directory: &Path, on_progress: F) -> (Vec<WalkedFile>, Vec<PathBuf>)
 where
     F: Fn(usize),
@@ -164,10 +165,14 @@ where
                         path: entry.path().to_path_buf(),
                         modified_ms,
                     });
-                    discovered += 1;
-                    if discovered % 256 == 0 || last_report.elapsed() >= Duration::from_millis(500) {
-                        last_report = Instant::now();
-                        on_progress(discovered);
+                    if is_video_file(&entry.path()) {
+                        discovered += 1;
+                        if discovered % 256 == 0
+                            || last_report.elapsed() >= Duration::from_millis(500)
+                        {
+                            last_report = Instant::now();
+                            on_progress(discovered);
+                        }
                     }
                 }
             }
@@ -196,18 +201,65 @@ fn is_video_problematic(video: &VideoScanComparisonRecord) -> bool {
         || video.fps == 0
 }
 
+const SCAN_PAGE_SIZE: i64 = 500;
+
+/// 対象ディレクトリ配下の登録済み動画数を返す。
+/// ディレクトリ走査中は正確な分母が確定しないため、この件数を進捗バーの推定分母に使う。
+fn count_registered_videos_under(shared: &Arc<Shared>, directories: &[PathBuf]) -> usize {
+    let resolved_dirs: Vec<String> = directories
+        .iter()
+        .map(|dir| {
+            crate::path_resolver::resolve_path(dir)
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    let mut count = 0usize;
+    let mut after_id = 0i64;
+    loop {
+        let page = match shared
+            .db
+            .get_videos_for_scan_comparison_page(SCAN_PAGE_SIZE, after_id)
+        {
+            Ok(page) => page,
+            Err(e) => {
+                eprintln!("Failed to count videos for scan progress: {e}");
+                break;
+            }
+        };
+        if page.is_empty() {
+            break;
+        }
+        count += page
+            .iter()
+            .filter(|video| {
+                resolved_dirs
+                    .iter()
+                    .any(|dir| network_mount::is_path_under_directory(&video.path, dir))
+            })
+            .count();
+        after_id = page.last().unwrap().id;
+        if (page.len() as i64) < SCAN_PAGE_SIZE {
+            break;
+        }
+    }
+    count
+}
+
 /// スキャン系メソッド共通の前処理。
+/// `on_walk_progress` には (発見した動画ファイル数, 推定分母の登録済み動画数) が渡される。
 pub async fn collect_scan_state(
     shared: &Arc<Shared>,
     directories: &[PathBuf],
     errors: &mut Vec<ScanError>,
     context_label: &str,
-    on_walk_progress: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    on_walk_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
 ) -> ScanState {
     let mut all_current_files: Vec<WalkedFile> = Vec::new();
     let mut scanned_dirs: HashSet<PathBuf> = HashSet::new();
     let mut failed_subdirs: HashSet<PathBuf> = HashSet::new();
     let mut discovered_total = 0usize;
+    let expected_total = count_registered_videos_under(shared, directories);
 
     for dir in directories {
         // 登録ディレクトリの表記と実体が違う場合（Unicode 正規化形など）も解決して走査する
@@ -222,18 +274,20 @@ pub async fn collect_scan_state(
                 let (files, failed) = tokio::task::spawn_blocking(move || {
                     get_all_files_with_progress(&dir_for_task, move |count| {
                         if let Some(callback) = &progress {
-                            callback(base + count);
+                            callback(base + count, expected_total);
                         }
                     })
                 })
                 .await
                 .unwrap_or_else(|_| (Vec::new(), vec![fallback_dir]));
-                discovered_total += files.len();
+                let mut video_count = 0usize;
                 for file in files {
                     if is_video_file(&file.path) {
                         all_current_files.push(file);
+                        video_count += 1;
                     }
                 }
+                discovered_total += video_count;
                 scanned_dirs.insert(dir.clone());
                 for failed_dir in failed {
                     eprintln!(
@@ -274,12 +328,11 @@ pub async fn collect_scan_state(
     let mut existing_videos: HashMap<String, VideoScanComparisonRecord> = HashMap::new();
     let mut problematic_paths: HashSet<PathBuf> = HashSet::new();
 
-    const PAGE_SIZE: i64 = 500;
     let mut after_id = 0i64;
     loop {
         let page = match shared
             .db
-            .get_videos_for_scan_comparison_page(PAGE_SIZE, after_id)
+            .get_videos_for_scan_comparison_page(SCAN_PAGE_SIZE, after_id)
         {
             Ok(page) => page,
             Err(e) => {
@@ -313,7 +366,7 @@ pub async fn collect_scan_state(
             }
         }
         after_id = page.last().unwrap().id;
-        if (page.len() as i64) < PAGE_SIZE {
+        if (page.len() as i64) < SCAN_PAGE_SIZE {
             break;
         }
     }
@@ -354,10 +407,17 @@ pub async fn get_video_metadata(shared: &Arc<Shared>, file_path: &Path) -> Resul
 pub async fn preview_scan(
     shared: &Arc<Shared>,
     directories: &[PathBuf],
+    on_walk_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
 ) -> crate::models::ScanPreviewResult {
     let mut errors: Vec<ScanError> = Vec::new();
-    // プレビューは走査の進捗を表示しない（モーダル側のローディング表示に任せる）
-    let state = collect_scan_state(shared, directories, &mut errors, "preview", None).await;
+    let state = collect_scan_state(
+        shared,
+        directories,
+        &mut errors,
+        "preview",
+        on_walk_progress,
+    )
+    .await;
     let mut already_counted: HashSet<String> = HashSet::new();
     let mut total_new = 0i64;
     let mut total_updated = 0i64;
@@ -406,7 +466,7 @@ pub struct ComprehensiveScanOutcome {
 pub async fn comprehensive_scan<F>(
     shared: &Arc<Shared>,
     directories: &[PathBuf],
-    on_walk_progress: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    on_walk_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
     mut on_progress: F,
 ) -> ComprehensiveScanOutcome
 where
@@ -424,7 +484,8 @@ where
     result.deleted_videos.extend(state.deleted_paths.iter().cloned());
 
     let problematic_videos: Vec<PathBuf> = state.problematic_paths.iter().cloned().collect();
-    let total_files = (state.all_current_files.len() + problematic_videos.len()) as i64;
+    // problematic は all_current_files の部分集合なので、総数は all_current_files の件数で足りる
+    let total_files = state.all_current_files.len() as i64;
     let mut processed_count = 0i64;
     let mut already_processed: HashSet<String> = HashSet::new();
 
@@ -453,7 +514,8 @@ where
         };
         if needs_process {
             queue.push((walked.path.clone(), existing));
-        } else {
+        } else if !state.problematic_paths.contains(&walked.path) {
+            // 問題のある動画は mtime が同じでも後段で再処理するため、未変更に含めない
             unchanged_count += 1;
         }
     }
@@ -465,6 +527,14 @@ where
             processed_count,
             total_files,
             format!("変更なし: {unchanged_count} 件を確認"),
+        );
+    }
+    if !queue.is_empty() {
+        // 走査完了時点で正確な分母が確定したことを、最初の完了を待たずに反映する
+        on_progress(
+            processed_count,
+            total_files,
+            "メタデータを確認中...".to_string(),
         );
     }
 
@@ -490,7 +560,11 @@ where
         match joined {
             Ok((path, existing, processed)) => {
                 processed_count += 1;
-                on_progress(processed_count, total_files, basename_of(&path));
+                on_progress(
+                    processed_count,
+                    total_files,
+                    format!("スキャン中: {}", basename_of(&path)),
+                );
                 let key = path_key(&path.to_string_lossy());
                 match processed {
                     Ok(Some(video)) => {
@@ -515,7 +589,11 @@ where
             }
             Err(join_error) => {
                 processed_count += 1;
-                on_progress(processed_count, total_files, String::new());
+                on_progress(
+                    processed_count,
+                    total_files,
+                    "スキャン処理が中断されました".to_string(),
+                );
                 result.errors.push(ScanError {
                     file_path: String::new(),
                     error: format!("スキャン処理が中断されました: {join_error}"),
@@ -567,7 +645,7 @@ pub struct ForceRescanOutcome {
 pub async fn force_rescan_all<F>(
     shared: &Arc<Shared>,
     directories: &[PathBuf],
-    on_walk_progress: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    on_walk_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
     mut on_progress: F,
 ) -> ForceRescanOutcome
 where
@@ -586,6 +664,9 @@ where
 
     let total_files = state.all_current_files.len() as i64;
     let mut processed_count = 0i64;
+    if total_files > 0 {
+        on_progress(0, total_files, "再スキャン中...".to_string());
+    }
 
     let mut join_set: JoinSet<(
         PathBuf,
@@ -622,7 +703,11 @@ where
         result.total_processed += 1;
         match joined {
             Ok((path, existing, processed)) => {
-                on_progress(processed_count, total_files, basename_of(&path));
+                on_progress(
+                    processed_count,
+                    total_files,
+                    format!("再スキャン中: {}", basename_of(&path)),
+                );
                 match processed {
                     Ok(Some(video)) => {
                         let has_changes = match &existing {
@@ -656,7 +741,7 @@ where
             }
             Err(join_error) => {
                 result.total_errors += 1;
-                on_progress(processed_count, total_files, String::new());
+                on_progress(processed_count, total_files, "再スキャン中...".to_string());
                 result.errors.push(ScanError {
                     file_path: String::new(),
                     error: format!("再スキャン処理が中断されました: {join_error}"),

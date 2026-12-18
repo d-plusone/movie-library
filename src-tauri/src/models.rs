@@ -149,11 +149,25 @@ impl ProgressEvent {
     }
 
     /// 件数の分母が未確定なフェーズ（ディレクトリ走査中など）の進捗。
-    /// total = 0 は「不確定」として扱われ、進捗バーは 0% のままメッセージだけ更新される。
+    /// total = 0 は「不確定」として扱われ、UI 側は不定形バーを表示する。
+    /// total = 0 のまま current に発見件数などを入れて更新してもよい。
     pub fn indeterminate(message: impl Into<String>) -> Self {
         ProgressEvent::Progress {
             current: 0,
             total: 0,
+            message: Some(message.into()),
+            file: None,
+            detail_current: None,
+            detail_total: None,
+            silent: None,
+        }
+    }
+
+    /// ファイル名を伴わない進捗（メッセージのみを表示するスキャン処理向け）。
+    pub fn progress_message(current: i64, total: i64, message: impl Into<String>) -> Self {
+        ProgressEvent::Progress {
+            current,
+            total,
             message: Some(message.into()),
             file: None,
             detail_current: None,

@@ -1,16 +1,43 @@
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ipc } from "../api/ipc";
 import { scanDirectoriesFlow } from "../api/operations";
 import { useFocusTrap } from "../lib/hooks";
 import { useNotify } from "../state/NotificationContext";
 import { useUi } from "../state/UiContext";
+import type { ProgressEvent } from "../types";
+
+interface ScanPreviewProgress {
+  current: number;
+  total: number;
+}
+
+function describeProgress(progress: ScanPreviewProgress | null): {
+  indeterminate: boolean;
+  pct: number;
+  text: string;
+} {
+  if (progress === null || progress.total <= 0) {
+    const text =
+      progress !== null && progress.current > 0
+        ? `${progress.current.toLocaleString()} 件`
+        : "確認中...";
+    return { indeterminate: true, pct: 0, text };
+  }
+  const pct = Math.min(100, Math.round((progress.current / progress.total) * 100));
+  return {
+    indeterminate: false,
+    pct,
+    text: `${progress.current.toLocaleString()} / ${progress.total.toLocaleString()} 件 (${pct}%)`,
+  };
+}
 
 export function ScanPreviewModal() {
   const qc = useQueryClient();
   const { notify } = useNotify();
   const ui = useUi();
   const modalRef = useRef<HTMLDivElement | null>(null);
+  const [progress, setProgress] = useState<ScanPreviewProgress | null>(null);
   const previewQuery = useQuery({
     queryKey: ["scan-preview"],
     queryFn: () => ipc().previewScan(),
@@ -20,11 +47,35 @@ export function ScanPreviewModal() {
     refetchOnMount: true,
   });
 
+  // 差分確認中は専用チャネルの進捗をモーダル内に表示する
+  useEffect(() => {
+    if (!ui.scanPreviewOpen) {
+      setProgress(null);
+      return;
+    }
+    const onProgress = (event: ProgressEvent): void => {
+      if (event.kind === "done") {
+        setProgress(null);
+        return;
+      }
+      setProgress({ current: event.current, total: event.total });
+    };
+    window.backendAPI.onScanPreviewProgress(onProgress);
+    return () => {
+      window.backendAPI.offScanPreviewProgress(onProgress);
+    };
+  }, [ui.scanPreviewOpen]);
+
   useFocusTrap(modalRef, ui.scanPreviewOpen);
 
   if (!ui.scanPreviewOpen) return null;
 
   const preview = previewQuery.data;
+  const {
+    indeterminate: progressIndeterminate,
+    pct: progressPct,
+    text: progressText,
+  } = describeProgress(progress);
   const close = (): void => {
     if (ui.scanLocked) return;
     ui.setScanPreviewOpen(false);
@@ -53,7 +104,20 @@ export function ScanPreviewModal() {
           </button>
         </div>
         <div className="modal-body">
-          {previewQuery.isFetching && <p className="scan-preview-loading">現在のファイル状態を確認しています...</p>}
+          {previewQuery.isFetching && (
+            <div className="scan-preview-loading">
+              <p className="scan-preview-loading-text">現在のファイル状態を確認しています...</p>
+              <div className="scan-preview-progress">
+                <div className="progress-bar-wrapper">
+                  <div
+                    className={`progress-bar${progressIndeterminate ? " indeterminate" : ""}`}
+                    style={progressIndeterminate ? undefined : { width: `${progressPct}%` }}
+                  />
+                </div>
+                <div className="progress-percentage">{progressText}</div>
+              </div>
+            </div>
+          )}
           {previewQuery.isError && (
             <div className="scan-preview-error">
               差分の確認に失敗しました。DBやファイルは変更されていません。

@@ -36,16 +36,17 @@ fn emit_operation(handle: &AppHandle, channel: &str, payload: OperationProgress)
 }
 
 /// ディレクトリ走査フェーズの進捗コールバック（NAS では数分かかることがある）。
-/// 件数の分母が分からないため、発見件数だけを不確定進捗として流す。
+/// 分母には登録済み動画数の推定値を渡す（0 件なら UI 側で不確定進捗として表示される）。
 fn walk_progress_callback(
     handle: AppHandle,
     channel: &'static str,
-) -> Arc<dyn Fn(usize) + Send + Sync> {
-    Arc::new(move |count| {
+    label: &'static str,
+) -> Arc<dyn Fn(usize, usize) + Send + Sync> {
+    Arc::new(move |discovered, expected| {
         emit_progress(
             &handle,
             channel,
-            ProgressEvent::silent_progress(0, 0, format!("ディレクトリを走査中... ({count} 件)")),
+            ProgressEvent::silent_progress(discovered as i64, expected as i64, label),
         );
     })
 }
@@ -515,12 +516,43 @@ pub async fn check_directory_exists(
         .await)
 }
 
+/// 差分プレビュー中にモーダル内へ進捗を届ける専用チャネル（他画面の進捗オーバーレイには出さない）
+const SCAN_PREVIEW_PROGRESS_CHANNEL: &str = "scan-preview-progress";
+
 #[tauri::command]
 pub async fn preview_scan(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<crate::models::ScanPreviewResult, String> {
-    let directories = available_directory_paths(&state, "skipped during scan preview").await?;
-    Ok(scanner::preview_scan(&state.shared, &directories).await)
+    emit_progress(
+        &app,
+        SCAN_PREVIEW_PROGRESS_CHANNEL,
+        ProgressEvent::silent_progress(0, 0, "現在のファイル状態を確認しています..."),
+    );
+    let directories =
+        match available_directory_paths(&state, "skipped during scan preview").await {
+            Ok(directories) => directories,
+            Err(error) => {
+                emit_progress(
+                    &app,
+                    SCAN_PREVIEW_PROGRESS_CHANNEL,
+                    ProgressEvent::silent_done("差分の確認に失敗しました"),
+                );
+                return Err(error);
+            }
+        };
+    let walk_progress = walk_progress_callback(
+        app.clone(),
+        SCAN_PREVIEW_PROGRESS_CHANNEL,
+        "現在のファイル状態を確認しています...",
+    );
+    let result = scanner::preview_scan(&state.shared, &directories, Some(walk_progress)).await;
+    emit_progress(
+        &app,
+        SCAN_PREVIEW_PROGRESS_CHANNEL,
+        ProgressEvent::silent_done("差分の確認が完了しました"),
+    );
+    Ok(result)
 }
 
 #[tauri::command]
@@ -528,28 +560,39 @@ pub async fn scan_directories(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ScanResult, String> {
-    let directories = available_directory_paths(&state, "skipped during scan").await?;
     emit_progress(
         &app,
         "scan-progress",
-        ProgressEvent::indeterminate("ディレクトリを走査中..."),
+        ProgressEvent::indeterminate("フォルダの接続を確認中..."),
     );
-    let walk_progress = walk_progress_callback(app.clone(), "scan-progress");
+    let directories = match available_directory_paths(&state, "skipped during scan").await {
+        Ok(directories) => directories,
+        Err(error) => {
+            emit_progress(
+                &app,
+                "scan-progress",
+                ProgressEvent::silent_done("スキャンに失敗しました"),
+            );
+            return Err(error);
+        }
+    };
+    emit_progress(
+        &app,
+        "scan-progress",
+        ProgressEvent::silent_progress(0, 0, "ディレクトリを走査中..."),
+    );
+    let walk_progress =
+        walk_progress_callback(app.clone(), "scan-progress", "ディレクトリを走査中...");
     let handle = app.clone();
     let result = scanner::comprehensive_scan(
         &state.shared,
         &directories,
         Some(walk_progress),
-        move |current, total, file| {
+        move |current, total, message| {
             emit_progress(
                 &handle,
                 "scan-progress",
-                ProgressEvent::progress_file(
-                    current,
-                    total,
-                    format!("スキャン中: {file}"),
-                    file,
-                ),
+                ProgressEvent::progress_message(current, total, message),
             );
         },
     )
@@ -613,28 +656,39 @@ pub async fn rescan_all_videos(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ScanResult, String> {
-    let directories = available_directory_paths(&state, "skipped during rescan").await?;
     emit_progress(
         &app,
         "rescan-progress",
-        ProgressEvent::indeterminate("ディレクトリを走査中..."),
+        ProgressEvent::indeterminate("フォルダの接続を確認中..."),
     );
-    let walk_progress = walk_progress_callback(app.clone(), "rescan-progress");
+    let directories = match available_directory_paths(&state, "skipped during rescan").await {
+        Ok(directories) => directories,
+        Err(error) => {
+            emit_progress(
+                &app,
+                "rescan-progress",
+                ProgressEvent::silent_done("再スキャンに失敗しました"),
+            );
+            return Err(error);
+        }
+    };
+    emit_progress(
+        &app,
+        "rescan-progress",
+        ProgressEvent::silent_progress(0, 0, "ディレクトリを走査中..."),
+    );
+    let walk_progress =
+        walk_progress_callback(app.clone(), "rescan-progress", "ディレクトリを走査中...");
     let handle = app.clone();
     let result = scanner::force_rescan_all(
         &state.shared,
         &directories,
         Some(walk_progress),
-        move |current, total, file| {
+        move |current, total, message| {
             emit_progress(
                 &handle,
                 "rescan-progress",
-                ProgressEvent::progress_file(
-                    current,
-                    total,
-                    format!("再スキャン中: {file}"),
-                    file,
-                ),
+                ProgressEvent::progress_message(current, total, message),
             );
         },
     )

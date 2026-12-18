@@ -110,6 +110,9 @@ const watchProgressListeners = createListenerPair<ProgressEvent>(
 const rescanProgressListeners = createListenerPair<ProgressEvent>(
   "rescan-progress",
 );
+const scanPreviewProgressListeners = createListenerPair<ProgressEvent>(
+  "scan-preview-progress",
+);
 const thumbnailProgressListeners = createListenerPair<ProgressEvent>(
   "thumbnail-progress",
 );
@@ -284,6 +287,12 @@ const backendAPI: BackendAPI = {
   },
   offRescanProgress: (callback: (data: ProgressEvent) => void) => {
     rescanProgressListeners.off(callback);
+  },
+  onScanPreviewProgress: (callback: (data: ProgressEvent) => void) => {
+    scanPreviewProgressListeners.on(callback);
+  },
+  offScanPreviewProgress: (callback: (data: ProgressEvent) => void) => {
+    scanPreviewProgressListeners.off(callback);
   },
   onThumbnailProgress: (callback: (data: ProgressEvent) => void) => {
     thumbnailProgressListeners.on(callback);

@@ -150,6 +150,9 @@ export interface BackendAPI {
   offWatchProgress(callback: (data: ProgressEvent) => void): void;
   onRescanProgress(callback: (data: ProgressEvent) => void): void;
   offRescanProgress(callback: (data: ProgressEvent) => void): void;
+  /** 差分プレビューモーダル内に表示する進捗（オーバーレイとは別チャネル） */
+  onScanPreviewProgress(callback: (data: ProgressEvent) => void): void;
+  offScanPreviewProgress(callback: (data: ProgressEvent) => void): void;
   onThumbnailProgress(callback: (data: ProgressEvent) => void): void;
   offThumbnailProgress(callback: (data: ProgressEvent) => void): void;
   /** 1 動画分のサムネイル生成・更新が完了した（一括生成中も逐次届く） */
