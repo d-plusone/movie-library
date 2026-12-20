@@ -16,6 +16,7 @@ import {
   computeListWindow,
   type GridMetrics,
   type ListMetrics,
+  type VirtualWindow,
 } from "./virtualization";
 
 const FOCUSABLE_SELECTOR = [
@@ -107,6 +108,53 @@ const DEFAULT_LIST_METRICS: ListMetrics = {
   paddingBottom: 20,
 };
 const DEFAULT_LIST_ITEM_HEIGHT = 128;
+const EMPTY_VIRTUAL_WINDOW: VirtualWindow = {
+  startIndex: 0,
+  endIndex: 0,
+  topSpacer: 0,
+  bottomSpacer: 0,
+};
+
+interface VirtualLayout {
+  total: number;
+  view: "grid" | "list";
+  columns: number;
+  gridMetrics: GridMetrics;
+  listMetrics: ListMetrics;
+  listOffsets: readonly number[];
+  viewportHeight: number;
+}
+
+function computeWindowForLayout(
+  layout: VirtualLayout,
+  scrollTop: number,
+): VirtualWindow {
+  if (layout.view === "grid") {
+    return computeGridWindow(
+      layout.total,
+      layout.columns,
+      layout.gridMetrics,
+      scrollTop,
+      layout.viewportHeight,
+    );
+  }
+  return computeListWindow(
+    layout.total,
+    layout.listOffsets,
+    layout.listMetrics,
+    scrollTop,
+    layout.viewportHeight,
+  );
+}
+
+function sameVirtualWindow(a: VirtualWindow, b: VirtualWindow): boolean {
+  return (
+    a.startIndex === b.startIndex &&
+    a.endIndex === b.endIndex &&
+    a.topSpacer === b.topSpacer &&
+    a.bottomSpacer === b.bottomSpacer
+  );
+}
 
 export interface VirtualRenderResult {
   /** 描画開始 index（含む） */
@@ -137,7 +185,11 @@ export function useVirtualRender<T extends { id: number }>(
       ? DEFAULT_VIEWPORT_HEIGHT
       : window.innerHeight || DEFAULT_VIEWPORT_HEIGHT,
   );
-  const [scrollTop, setScrollTop] = useState(0);
+  // スクロール位置は ref で保持し、描画範囲が変わったときだけ再描画する。
+  // （毎フレーム setState すると WebView でスクロールがカクつくため）
+  const scrollTopRef = useRef(0);
+  const [, setWindowRevision] = useState(0);
+  const windowRef = useRef<VirtualWindow>(EMPTY_VIRTUAL_WINDOW);
   const [gridMetrics, setGridMetrics] =
     useState<GridMetrics>(DEFAULT_GRID_METRICS);
   const [listMetrics, setListMetrics] =
@@ -204,7 +256,7 @@ export function useVirtualRender<T extends { id: number }>(
     return () => observer.disconnect();
   }, [containerRef, view, columns, hasItems]);
 
-  // スクロール位置を rAF で間引いて反映する
+  // スクロール位置を rAF で間引いて追従し、描画範囲が変わった場合のみ再描画する
   useEffect(() => {
     const el = containerRef.current;
     if (el === null) return;
@@ -213,7 +265,15 @@ export function useVirtualRender<T extends { id: number }>(
       if (frame !== 0) return;
       frame = window.requestAnimationFrame(() => {
         frame = 0;
-        setScrollTop(el.scrollTop);
+        const nextScrollTop = el.scrollTop;
+        scrollTopRef.current = nextScrollTop;
+        const nextWindow = computeWindowForLayout(
+          layoutRef.current,
+          nextScrollTop,
+        );
+        if (!sameVirtualWindow(nextWindow, windowRef.current)) {
+          setWindowRevision((revision) => revision + 1);
+        }
       });
     };
     el.addEventListener("scroll", onScroll, { passive: true });
@@ -268,33 +328,23 @@ export function useVirtualRender<T extends { id: number }>(
     heightsVersion,
   ]);
 
-  const virtualWindow = useMemo(() => {
-    if (view === "grid") {
-      return computeGridWindow(
-        total,
-        columns,
-        gridMetrics,
-        scrollTop,
-        viewportHeight,
-      );
-    }
-    return computeListWindow(
-      total,
-      listOffsets,
-      listMetrics,
-      scrollTop,
-      viewportHeight,
-    );
-  }, [
-    view,
+  const layout: VirtualLayout = {
     total,
+    view,
     columns,
     gridMetrics,
-    listOffsets,
     listMetrics,
-    scrollTop,
+    listOffsets,
     viewportHeight,
-  ]);
+  };
+  const layoutRef = useRef<VirtualLayout>(layout);
+  layoutRef.current = layout;
+
+  const virtualWindow = computeWindowForLayout(
+    layout,
+    scrollTopRef.current,
+  );
+  windowRef.current = virtualWindow;
 
   const revealIndex = useCallback(
     (index: number): void => {
@@ -338,7 +388,14 @@ export function useVirtualRender<T extends { id: number }>(
         Math.max(0, itemTop + itemHeight / 2 - el.clientHeight / 2),
       );
       el.scrollTop = target;
-      setScrollTop(el.scrollTop);
+      scrollTopRef.current = el.scrollTop;
+      const nextWindow = computeWindowForLayout(
+        layoutRef.current,
+        scrollTopRef.current,
+      );
+      if (!sameVirtualWindow(nextWindow, windowRef.current)) {
+        setWindowRevision((revision) => revision + 1);
+      }
     },
     [
       containerRef,

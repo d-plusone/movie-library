@@ -238,7 +238,7 @@ export const VideoItem = memo(function VideoItem({
                     key={`${image.label}-${imageIndex}`}
                     src={image.src}
                     alt={`${video.title} - ${image.label}`}
-                    loading="lazy"
+                    decoding="async"
                     className={`thumbnail-image${imageIndex === activeIndex ? " active" : ""}${settledImageSrcs.has(image.src) ? " is-loaded" : ""}`}
                     onLoad={() => markImageSettled(image.src)}
                     onError={() => handleImageLoadError(image.src)}
@@ -267,7 +267,7 @@ export const VideoItem = memo(function VideoItem({
           <img
             src={images[0]!.src}
             alt={video.title}
-            loading="lazy"
+            decoding="async"
             className={
               settledImageSrcs.has(images[0]!.src)
                 ? undefined
