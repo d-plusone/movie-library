@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useLayoutEffect, useRef } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -136,7 +136,7 @@ describe("useVirtualRender", () => {
     });
   }
 
-  it("renders only visible rows plus overscan and updates the window on revealIndex", () => {
+  it("renders only visible rows plus overscan and smoothly updates the window on revealIndex", async () => {
     mockComputedStyle();
     render(<Harness />);
 
@@ -146,12 +146,18 @@ describe("useVirtualRender", () => {
     expect(screen.getByTestId("spacers")).toHaveTextContent("0/10296");
 
     fireEvent.click(screen.getByRole("button", { name: "reveal 50" }));
-    const [start, end] = screen
-      .getByTestId("range")
-      .textContent!.split("-")
-      .map(Number);
-    expect(start).toBeLessThanOrEqual(50);
-    expect(end).toBeGreaterThan(50);
+    const list = document.getElementById("videoList")!;
+    expect(vi.mocked(list.scrollTo)).toHaveBeenCalledWith(
+      expect.objectContaining({ behavior: "smooth" }),
+    );
+    await waitFor(() => {
+      const [start, end] = screen
+        .getByTestId("range")
+        .textContent!.split("-")
+        .map(Number);
+      expect(start).toBeLessThanOrEqual(50);
+      expect(end).toBeGreaterThan(50);
+    });
     expect(screen.getByTestId("spacers").textContent).not.toBe("0/10296");
   });
 });

@@ -387,14 +387,19 @@ export function useVirtualRender<T extends { id: number }>(
         maxScroll,
         Math.max(0, itemTop + itemHeight / 2 - el.clientHeight / 2),
       );
-      el.scrollTop = target;
-      scrollTopRef.current = el.scrollTop;
-      const nextWindow = computeWindowForLayout(
-        layoutRef.current,
-        scrollTopRef.current,
-      );
-      if (!sameVirtualWindow(nextWindow, windowRef.current)) {
-        setWindowRevision((revision) => revision + 1);
+      // 修正前と同じくキーボード移動時はなめらかにスクロールする
+      if (typeof el.scrollTo === "function") {
+        el.scrollTo({ top: target, behavior: "smooth" });
+      } else {
+        el.scrollTop = target;
+        scrollTopRef.current = el.scrollTop;
+        const nextWindow = computeWindowForLayout(
+          layoutRef.current,
+          scrollTopRef.current,
+        );
+        if (!sameVirtualWindow(nextWindow, windowRef.current)) {
+          setWindowRevision((revision) => revision + 1);
+        }
       }
     },
     [

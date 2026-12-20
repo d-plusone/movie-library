@@ -50,6 +50,21 @@ Object.defineProperty(window.HTMLMediaElement.prototype, "pause", {
   configurable: true,
   value: vi.fn(),
 });
+// jsdom は scrollTo 未実装のため、呼ばれたら即座に scrollTop を反映して scroll を発火する
+Object.defineProperty(window.Element.prototype, "scrollTo", {
+  configurable: true,
+  writable: true,
+  value: vi.fn(function (
+    this: HTMLElement,
+    options?: ScrollToOptions | number,
+    y?: number,
+  ) {
+    const top =
+      typeof options === "number" ? (y ?? 0) : (options?.top ?? 0);
+    this.scrollTop = top;
+    this.dispatchEvent(new Event("scroll"));
+  }),
+});
 
 afterEach(() => {
   cleanup();
