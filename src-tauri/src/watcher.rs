@@ -658,12 +658,20 @@ impl WatcherService {
                     | EventKind::Create(notify::event::CreateKind::Any) => {
                         WatchMsg::Added(path.clone())
                     }
-                    EventKind::Remove(notify::event::RemoveKind::File)
-                    | EventKind::Remove(notify::event::RemoveKind::Any) => {
+                    EventKind::Remove(notify::event::RemoveKind::File) => {
                         WatchMsg::Removed(path.clone())
                     }
                     EventKind::Remove(notify::event::RemoveKind::Folder) => {
                         WatchMsg::RemovedDir(path.clone())
+                    }
+                    EventKind::Remove(notify::event::RemoveKind::Any) => {
+                        // 拡張子でファイル/ディレクトリを判別する（ディレクトリ削除は
+                        // FSEvents で Any として届くことがあり、取りこぼすと配下の動画が残る）
+                        if scanner::is_video_file(path) {
+                            WatchMsg::Removed(path.clone())
+                        } else {
+                            WatchMsg::RemovedDir(path.clone())
+                        }
                     }
                     _ => continue,
                 };
@@ -748,7 +756,8 @@ impl WatcherService {
                 format!("新しい動画を処理中: {basename}"),
             ),
         );
-        let processed = scanner::process_file(&self.shared, &file_path, false, None).await;
+        let processed =
+            scanner::process_file(&self.shared, &file_path, false, None, false).await;
         match processed {
             Ok(video) => {
                 self.emit("video-added", file_path.to_string_lossy().to_string());
@@ -895,24 +904,92 @@ impl WatcherService {
 
     async fn handle_removed_dir(self: &Arc<Self>, dir_path: PathBuf) {
         let dir_str = dir_path.to_string_lossy().to_string();
+        let dir_key = crate::path_resolver::path_key(&dir_str);
         let registered = self.get_registered_directory_paths().await;
-        if !registered.iter().any(|d| d == &dir_str) {
+        let is_registered_root = registered
+            .iter()
+            .any(|d| crate::path_resolver::path_key(d) == dir_key);
+
+        if is_registered_root {
+            let state = self.confirm_removal(&dir_path).await;
+            if state == PathState::Present {
+                return;
+            }
+            let state_label = match state {
+                PathState::Present => "present",
+                PathState::Missing => "missing",
+                PathState::Unknown => "unknown",
+            };
+            self.handle_directory_unavailable(
+                &dir_str,
+                &format!("watch root unavailable ({state_label})"),
+            )
+            .await;
+            return;
+        }
+
+        // 登録ディレクトリ配下のサブフォルダ削除。FSEvents では配下のファイル削除
+        // イベントが個別に来ないことがあるため、該当フォルダ配下の DB レコードを直接削除する。
+        let Some(owner) = self.find_registered_directory_owner(&dir_str).await else {
+            return;
+        };
+        if self.availability_of(&owner).as_deref() == Some("offline") {
+            return;
+        }
+        if !self.is_directory_available(Path::new(&owner)).await {
+            self.handle_directory_unavailable(
+                &owner,
+                "subdirectory unlinked while directory is unreachable",
+            )
+            .await;
             return;
         }
         let state = self.confirm_removal(&dir_path).await;
-        if state == PathState::Present {
+        if state != PathState::Missing {
+            if state == PathState::Unknown {
+                self.handle_unreachable_path(&dir_path).await;
+            }
             return;
         }
-        let state_label = match state {
-            PathState::Present => "present",
-            PathState::Missing => "missing",
-            PathState::Unknown => "unknown",
+        if tokio::fs::metadata(&dir_path).await.is_ok() {
+            return;
+        }
+        let removed_paths = match self.shared.db.remove_videos_under_directory(&dir_str) {
+            Ok(paths) => paths,
+            Err(error) => {
+                eprintln!(
+                    "Failed to remove videos under deleted directory {}: {error}",
+                    dir_path.display()
+                );
+                return;
+            }
         };
-        self.handle_directory_unavailable(
-            &dir_str,
-            &format!("watch root unavailable ({state_label})"),
-        )
-        .await;
+        if removed_paths.is_empty() {
+            return;
+        }
+        let folder_name = dir_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| dir_str.clone());
+        let count = removed_paths.len() as i64;
+        self.emit_progress(
+            "watch-progress",
+            ProgressEvent::silent_progress(
+                0,
+                count,
+                format!("削除されたフォルダの動画を整理中: {folder_name}"),
+            ),
+        );
+        for path in removed_paths {
+            self.emit("video-removed", path);
+        }
+        self.emit_progress(
+            "watch-progress",
+            ProgressEvent::done(
+                format!("削除されたフォルダの動画を{count}件削除しました: {folder_name}"),
+                "info",
+            ),
+        );
     }
 }
 

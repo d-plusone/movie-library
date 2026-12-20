@@ -212,6 +212,47 @@ const VIDEO_COLUMNS: &str = "v.id, v.path, v.filename, v.title, v.duration, v.si
     v.updated_at, v.file_hash, v.partial_hash, v.watched_at, v.watch_position, \
     v.hidden, v.original_path";
 
+type VideoDeleteTarget = (i64, String, Option<String>, String);
+
+/// 指定ディレクトリ配下（自身を含む）の動画レコードを集める。
+fn collect_video_delete_targets(
+    conn: &Connection,
+    directory_path: &str,
+) -> Result<Vec<VideoDeleteTarget>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id, path, thumbnail_path, chapter_thumbnails FROM videos")
+        .map_err(|e| format!("動画の取得に失敗しました: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| format!("動画の取得に失敗しました: {e}"))?;
+    let mut targets: Vec<VideoDeleteTarget> = Vec::new();
+    for row in rows {
+        let target = row.map_err(|e| format!("動画の取得に失敗しました: {e}"))?;
+        if network_mount::is_path_under_directory(&target.1, directory_path) {
+            targets.push(target);
+        }
+    }
+    Ok(targets)
+}
+
+fn remove_thumbnail_files(targets: &[VideoDeleteTarget]) {
+    for (_, _, thumb, chapters) in targets {
+        if let Some(t) = thumb {
+            let _ = std::fs::remove_file(t);
+        }
+        for chapter in safe_parse_chapter_thumbnails(chapters) {
+            let _ = std::fs::remove_file(&chapter.path);
+        }
+    }
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
     path: PathBuf,
@@ -457,21 +498,50 @@ impl Db {
             .clone()
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| data.filename.clone());
-        conn.query_row(
+        // 一意インデックスが旧 DB の重複データ等で作成できなかった場合にも
+        // 登録・更新できるよう、ON CONFLICT に依存せず明示的に存在確認する。
+        let existing_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM videos WHERE path = ?1 ORDER BY id ASC LIMIT 1",
+                params![data.path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("動画の登録に失敗しました: {e}"))?;
+        if let Some(id) = existing_id {
+            conn.execute(
+                "UPDATE videos SET \
+                 filename = ?1, title = ?2, duration = ?3, size = ?4, \
+                 width = ?5, height = ?6, fps = ?7, codec = ?8, bitrate = ?9, \
+                 created_at = ?10, modified_at = ?11, updated_at = ?12, \
+                 thumbnail_path = ?13, chapter_thumbnails = ?14 \
+                 WHERE id = ?15",
+                params![
+                    data.filename,
+                    title,
+                    data.duration.unwrap_or(0),
+                    data.size.unwrap_or(0),
+                    data.width.unwrap_or(0),
+                    data.height.unwrap_or(0),
+                    data.fps.unwrap_or(0),
+                    data.codec.clone().unwrap_or_default(),
+                    data.bitrate.unwrap_or(0),
+                    created_at,
+                    modified_at,
+                    now,
+                    data.thumbnail_path,
+                    chapters,
+                    id,
+                ],
+            )
+            .map_err(|e| format!("動画の登録に失敗しました: {e}"))?;
+            return Ok(id);
+        }
+        conn.execute(
             "INSERT INTO videos \
              (path, filename, title, duration, size, width, height, fps, codec, bitrate, \
               created_at, modified_at, added_at, updated_at, thumbnail_path, chapter_thumbnails) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
-             ON CONFLICT(path) DO UPDATE SET \
-              filename = excluded.filename, title = excluded.title, \
-              duration = excluded.duration, size = excluded.size, \
-              width = excluded.width, height = excluded.height, fps = excluded.fps, \
-              codec = excluded.codec, bitrate = excluded.bitrate, \
-              created_at = excluded.created_at, modified_at = excluded.modified_at, \
-              updated_at = excluded.updated_at, \
-              thumbnail_path = excluded.thumbnail_path, \
-              chapter_thumbnails = excluded.chapter_thumbnails \
-             RETURNING id",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 data.path,
                 data.filename,
@@ -490,9 +560,9 @@ impl Db {
                 data.thumbnail_path,
                 chapters,
             ],
-            |row| row.get(0),
         )
-        .map_err(|e| format!("動画の登録に失敗しました: {e}"))
+        .map_err(|e| format!("動画の登録に失敗しました: {e}"))?;
+        Ok(conn.last_insert_rowid())
     }
 
     /// フロントからの更新データ（JSON オブジェクト）で動画を更新する。
@@ -1224,18 +1294,23 @@ impl Db {
             .map(|s| s.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| directory_path.to_string());
+        let existing_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM directories WHERE path = ?1 ORDER BY id ASC LIMIT 1",
+                params![directory_path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("ディレクトリの登録に失敗しました: {e}"))?;
+        if let Some(id) = existing_id {
+            return Ok(id);
+        }
         conn.execute(
-            "INSERT INTO directories(path, name, added_at) VALUES (?1, ?2, ?3) \
-             ON CONFLICT(path) DO NOTHING",
+            "INSERT INTO directories(path, name, added_at) VALUES (?1, ?2, ?3)",
             params![directory_path, name, now_iso()],
         )
         .map_err(|e| format!("ディレクトリの登録に失敗しました: {e}"))?;
-        conn.query_row(
-            "SELECT id FROM directories WHERE path = ?1",
-            params![directory_path],
-            |row| row.get(0),
-        )
-        .map_err(|e| format!("ディレクトリの登録に失敗しました: {e}"))
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn get_directories(&self) -> Result<Vec<Directory>, String> {
@@ -1266,9 +1341,33 @@ impl Db {
 
     /// ディレクトリ登録解除。配下の Video（孤立レコード）も同一トランザクションで削除し、
     /// アプリ生成物（サムネイル）のみベストエフォートで削除する。元動画ファイルには触れない。
+    /// 指定ディレクトリ配下（自身を含む）の動画レコードとサムネイルを削除し、
+    /// 削除した動画パス一覧を返す（監視中にサブフォルダが削除されたとき用）。
+    pub fn remove_videos_under_directory(
+        &self,
+        directory_path: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut conn = self.lock()?;
+        let targets = collect_video_delete_targets(&conn, directory_path)?;
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("動画の削除に失敗しました: {e}"))?;
+        for (id, _, _, _) in &targets {
+            tx.execute("DELETE FROM videos WHERE id = ?1", params![id])
+                .map_err(|e| format!("動画の削除に失敗しました: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("動画の削除を確定できません: {e}"))?;
+        drop(conn);
+        remove_thumbnail_files(&targets);
+        Ok(targets.into_iter().map(|(_, path, _, _)| path).collect())
+    }
+
     pub fn remove_directory(&self, directory_path: &str) -> Result<bool, String> {
-        // 対象動画とサムネイルを先に集める
-        let (targets, exists) = {
+        let targets = {
             let conn = self.lock()?;
             let dir_exists: bool = conn
                 .query_row(
@@ -1280,35 +1379,13 @@ impl Db {
             if !dir_exists {
                 return Ok(false);
             }
-            let mut stmt = conn
-                .prepare("SELECT id, path, thumbnail_path, chapter_thumbnails FROM videos")
-                .map_err(|e| format!("ディレクトリの削除に失敗しました: {e}"))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(|e| format!("ディレクトリの削除に失敗しました: {e}"))?;
-            let mut targets: Vec<(i64, Option<String>, String)> = Vec::new();
-            for row in rows {
-                let (id, path, thumb, chapters) =
-                    row.map_err(|e| format!("ディレクトリの削除に失敗しました: {e}"))?;
-                if network_mount::is_path_under_directory(&path, directory_path) {
-                    targets.push((id, thumb, chapters));
-                }
-            }
-            (targets, true)
+            collect_video_delete_targets(&conn, directory_path)?
         };
-        let _ = exists;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction()
             .map_err(|e| format!("ディレクトリの削除に失敗しました: {e}"))?;
-        for (id, _, _) in &targets {
+        for (id, _, _, _) in &targets {
             tx.execute("DELETE FROM videos WHERE id = ?1", params![id])
                 .map_err(|e| format!("ディレクトリの削除に失敗しました: {e}"))?;
         }
@@ -1323,14 +1400,7 @@ impl Db {
         drop(conn);
         // DB の削除が確定してからサムネイルを削除する
         // （トランザクション失敗時にサムネイルだけ消えるのを防ぐ）
-        for (_, thumb, chapters) in &targets {
-            if let Some(t) = thumb {
-                let _ = std::fs::remove_file(t);
-            }
-            for chapter in safe_parse_chapter_thumbnails(chapters) {
-                let _ = std::fs::remove_file(&chapter.path);
-            }
-        }
+        remove_thumbnail_files(&targets);
         Ok(deleted == 1)
     }
 
@@ -1365,18 +1435,23 @@ impl Db {
     }
 
     fn ensure_tag(tx: &rusqlite::Transaction<'_>, name: &str) -> Result<i64, String> {
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM tags WHERE name = ?1 ORDER BY id ASC LIMIT 1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("タグの作成に失敗しました: {e}"))?;
+        if let Some(id) = existing_id {
+            return Ok(id);
+        }
         tx.execute(
-            "INSERT INTO tags(name, color, created_at) VALUES (?1, '#007AFF', ?2) \
-             ON CONFLICT(name) DO NOTHING",
+            "INSERT INTO tags(name, color, created_at) VALUES (?1, '#007AFF', ?2)",
             params![name, now_iso()],
         )
         .map_err(|e| format!("タグの作成に失敗しました: {e}"))?;
-        tx.query_row(
-            "SELECT id FROM tags WHERE name = ?1",
-            params![name],
-            |row| row.get(0),
-        )
-        .map_err(|e| format!("タグの作成に失敗しました: {e}"))
+        Ok(tx.last_insert_rowid())
     }
 
     pub fn add_tag_to_video(&self, video_id: i64, tag_name: &str) -> bool {
@@ -1689,7 +1764,8 @@ fn ensure_schema(conn: &Connection) -> Result<(), String> {
         }
     }
 
-    // インデックス（Prisma 時代と同名。重複データ等で失敗しても起動は続ける）
+    // インデックス（Prisma 時代と同名。旧 DB に重複データがあると UNIQUE 作成に失敗し得るため、
+    // 失敗しても起動は続ける。登録系の処理は一意インデックスに依存しないよう実装している）
     for index_sql in [
         "CREATE UNIQUE INDEX IF NOT EXISTS videos_path_key ON videos(path)",
         "CREATE UNIQUE INDEX IF NOT EXISTS directories_path_key ON directories(path)",
@@ -1708,7 +1784,11 @@ fn ensure_schema(conn: &Connection) -> Result<(), String> {
         "CREATE INDEX IF NOT EXISTS videos_original_path_idx ON videos(original_path)",
         "CREATE INDEX IF NOT EXISTS video_tags_tag_id_idx ON video_tags(tag_id)",
     ] {
-        let _ = conn.execute_batch(index_sql);
+        if let Err(error) = conn.execute_batch(index_sql) {
+            if index_sql.contains("UNIQUE") {
+                eprintln!("Warning: failed to create unique index ({index_sql}): {error}");
+            }
+        }
     }
     Ok(())
 }
@@ -1882,6 +1962,49 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM videos", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_succeed_even_when_unique_indexes_are_missing() {
+        let (db, dir) = test_db();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS videos_path_key;\
+                 DROP INDEX IF EXISTS directories_path_key;\
+                 DROP INDEX IF EXISTS tags_name_key;",
+            )
+            .unwrap();
+        }
+        let id1 = db.add_video(&sample_video("/lib/a.mp4")).unwrap();
+        let mut updated = sample_video("/lib/a.mp4");
+        updated.title = Some("更新後".to_string());
+        let id2 = db.add_video(&updated).unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(db.get_video(id1).unwrap().unwrap().title, "更新後");
+
+        let dir_id1 = db.add_directory("/lib").unwrap();
+        let dir_id2 = db.add_directory("/lib").unwrap();
+        assert_eq!(dir_id1, dir_id2);
+
+        assert!(db.add_tag_to_video(id1, "タグ"));
+        assert!(db.add_tag_to_video(id1, "タグ"));
+        assert_eq!(db.get_tags().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removes_videos_under_a_subdirectory_only() {
+        let (db, dir) = test_db();
+        let keep = db.add_video(&sample_video("/lib/keep.mp4")).unwrap();
+        db.add_video(&sample_video("/lib/sub/delete.mp4")).unwrap();
+        db.add_video(&sample_video("/lib/sub2/also-keep.mp4"))
+            .unwrap();
+        let removed = db.remove_videos_under_directory("/lib/sub").unwrap();
+        assert_eq!(removed, vec!["/lib/sub/delete.mp4".to_string()]);
+        assert!(db.get_video(keep).unwrap().is_some());
+        assert_eq!(db.video_count().unwrap(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

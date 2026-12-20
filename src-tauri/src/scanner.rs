@@ -28,6 +28,14 @@ pub const SUPPORTED_EXTENSIONS: [&str; 15] = [
 /// ネットワーク越しの ffprobe は 1 本あたり数百 ms かかるため、並列化で短縮する。
 const PROCESS_CONCURRENCY: usize = 4;
 
+/// 登録ディレクトリの存在確認（NAS 切断時に無限に待たないための上限）
+const DIR_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// 1 ディレクトリの再帰走査の上限。巨大なライブラリでも通常は十分収まる値にし、
+/// NAS 切断などで walkdir が固まった場合にスキャン全体がハングしないようにする。
+const DIR_WALK_TIMEOUT: Duration = Duration::from_secs(180);
+/// 1 ファイルの ffprobe の上限（NAS 切断などでプロセスが応答しない場合の保護）
+const FFPROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// ディレクトリ走査で見つけた 1 ファイル分の情報。
 /// 走査時の stat 結果を保持し、後段で同じファイルをもう一度 stat しないようにする。
 #[derive(Debug, Clone)]
@@ -262,22 +270,57 @@ pub async fn collect_scan_state(
     for dir in directories {
         // 登録ディレクトリの表記と実体が違う場合（Unicode 正規化形など）も解決して走査する
         let dir = &crate::path_resolver::resolve_path(dir);
-        // アクセス可否（タイムアウトなしの単純チェック。NAS 切断時はここで失敗する）
-        match tokio::fs::metadata(dir).await {
-            Ok(_) => {
+        // アクセス可否（タイムアウト付き。NAS 切断時にここで固まらないようにする）
+        match tokio::time::timeout(DIR_CHECK_TIMEOUT, tokio::fs::metadata(dir)).await {
+            Ok(Ok(_)) => {
                 let dir_for_task = dir.clone();
                 let fallback_dir = dir.clone();
                 let base = discovered_total;
                 let progress = on_walk_progress.clone();
-                let (files, failed) = tokio::task::spawn_blocking(move || {
-                    get_all_files_with_progress(&dir_for_task, move |count| {
-                        if let Some(callback) = &progress {
-                            callback(base + count, expected_total);
-                        }
-                    })
-                })
-                .await
-                .unwrap_or_else(|_| (Vec::new(), vec![fallback_dir]));
+                let walk_result = tokio::time::timeout(
+                    DIR_WALK_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        get_all_files_with_progress(&dir_for_task, move |count| {
+                            if let Some(callback) = &progress {
+                                callback(base + count, expected_total);
+                            }
+                        })
+                    }),
+                )
+                .await;
+                let (files, failed) = match walk_result {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(join_error)) => {
+                        eprintln!(
+                            "Directory walk task failed during {context_label}: {}: {join_error}",
+                            dir.display()
+                        );
+                        errors.push(ScanError {
+                            file_path: dir.to_string_lossy().to_string(),
+                            error: format!("Directory scan task failed: {join_error}"),
+                            error_code: None,
+                            timestamp: crate::db::now_iso(),
+                        });
+                        (Vec::new(), vec![fallback_dir])
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "Directory walk timed out during {context_label}: {}",
+                            dir.display()
+                        );
+                        errors.push(ScanError {
+                            file_path: dir.to_string_lossy().to_string(),
+                            error: format!(
+                                "Directory scan timed out after {}s",
+                                DIR_WALK_TIMEOUT.as_secs()
+                            ),
+                            error_code: Some("timeout".to_string()),
+                            timestamp: crate::db::now_iso(),
+                        });
+                        // scanned_dirs に入れないことで、既存動画が削除扱いになるのを防ぐ
+                        continue;
+                    }
+                };
                 let mut video_count = 0usize;
                 for file in files {
                     if is_video_file(&file.path) {
@@ -301,7 +344,7 @@ pub async fn collect_scan_state(
                     failed_subdirs.insert(failed_dir);
                 }
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 eprintln!(
                     "Skipping inaccessible directory during {context_label}: {}",
                     dir.display()
@@ -310,6 +353,21 @@ pub async fn collect_scan_state(
                     file_path: dir.to_string_lossy().to_string(),
                     error: format!("Directory inaccessible: {error}"),
                     error_code: error.raw_os_error().map(|c| c.to_string()),
+                    timestamp: crate::db::now_iso(),
+                });
+            }
+            Err(_) => {
+                eprintln!(
+                    "Directory check timed out during {context_label}: {}",
+                    dir.display()
+                );
+                errors.push(ScanError {
+                    file_path: dir.to_string_lossy().to_string(),
+                    error: format!(
+                        "Directory check timed out after {}s",
+                        DIR_CHECK_TIMEOUT.as_secs()
+                    ),
+                    error_code: Some("timeout".to_string()),
                     timestamp: crate::db::now_iso(),
                 });
             }
@@ -396,7 +454,15 @@ pub async fn get_video_metadata(shared: &Arc<Shared>, file_path: &Path) -> Resul
         crate::path_resolver::resolve_path(file_path).to_string_lossy().to_string(),
     ))
     .collect();
-    let stdout = ffmpeg::run_capture(&ffprobe, &args).await?;
+    let stdout = tokio::time::timeout(FFPROBE_TIMEOUT, ffmpeg::run_capture(&ffprobe, &args))
+        .await
+        .map_err(|_| {
+            format!(
+                "FFprobe がタイムアウトしました ({}s): {}",
+                FFPROBE_TIMEOUT.as_secs(),
+                file_path.display()
+            )
+        })??;
     serde_json::from_str::<FfprobeMetadata>(&stdout)
         .map_err(|e| format!("FFprobe の出力をパースできません: {e}"))
 }
@@ -547,7 +613,9 @@ where
             let (path, existing) = queue[next].clone();
             let shared_clone = shared.clone();
             join_set.spawn(async move {
-                let processed = process_file(&shared_clone, &path, false, existing.as_ref()).await;
+                let processed =
+                    process_file(&shared_clone, &path, false, existing.as_ref(), existing.is_none())
+                        .await;
                 (path, existing, processed)
             });
             next += 1;
@@ -611,7 +679,15 @@ where
         let basename = basename_of(&problematic_path);
         on_progress(processed_count, total_files, format!("再処理: {basename}"));
         let existing = state.existing_videos.get(&key);
-        match process_file(shared, &problematic_path, true, existing).await {
+        match process_file(
+            shared,
+            &problematic_path,
+            true,
+            existing,
+            existing.is_none(),
+        )
+        .await
+        {
             Ok(Some(video)) => result.reprocessed_videos.push(video),
             Ok(None) => {}
             Err(error) => {
@@ -689,7 +765,9 @@ where
             }
             let shared_clone = shared.clone();
             join_set.spawn(async move {
-                let processed = process_file(&shared_clone, &path, true, existing.as_ref()).await;
+                let processed =
+                    process_file(&shared_clone, &path, true, existing.as_ref(), existing.is_none())
+                        .await;
                 (path, existing, processed)
             });
             next += 1;
@@ -753,13 +831,24 @@ where
     result
 }
 
+fn resolve_video_title(existing: Option<&VideoScanComparisonRecord>, stem: &str) -> String {
+    existing
+        .map(|record| record.title.clone())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| stem.to_string())
+}
+
 /// 単一ファイルのメタデータを取得して DB へ upsert する。
 /// 既存で未変更なら既存情報を返す。force の場合は常に再処理する。
+///
+/// `path_key_lookup_checked` が true の場合は、呼び出し側（スキャン）が既に
+/// NFC 正規化キーで既存レコードを照合済みのため、DB 全体の再走査フォールバックを省略する。
 pub async fn process_file(
     shared: &Arc<Shared>,
     file_path: &Path,
     force_reprocess: bool,
     existing_hint: Option<&VideoScanComparisonRecord>,
+    path_key_lookup_checked: bool,
 ) -> Result<Option<ProcessedVideo>, String> {
     let file_name = file_path
         .file_name()
@@ -769,8 +858,9 @@ pub async fn process_file(
         return Ok(None);
     }
 
-    let stats = tokio::fs::metadata(file_path)
+    let stats = tokio::time::timeout(DIR_CHECK_TIMEOUT, tokio::fs::metadata(file_path))
         .await
+        .map_err(|_| format!("ファイル情報の取得がタイムアウトしました: {}", file_path.display()))?
         .map_err(|e| format!("ファイル情報を取得できません: {e}"))?;
     let mtime = stats.modified().unwrap_or_else(|_| std::time::SystemTime::now());
     let btime = stats.created().unwrap_or(mtime);
@@ -782,7 +872,7 @@ pub async fn process_file(
         None => {
             let fs_path = file_path.to_string_lossy().to_string();
             let mut found = shared.db.get_video_by_path(&fs_path).map_err(|e| e)?;
-            if found.is_none() && !fs_path.is_ascii() {
+            if found.is_none() && !path_key_lookup_checked && !fs_path.is_ascii() {
                 // 正規化形の違いで見つからない場合: キー一致の行を探し、パスを実体に合わせる
                 if let Some((id, _db_path)) = shared
                     .db
@@ -880,11 +970,7 @@ pub async fn process_file(
 
     // 既存タイトル（ユーザーが編集した場合を含む）は再スキャンで上書きしない。
     // 新規登録時のみファイル名の stem をタイトルとして使う。
-    let title = existing_record
-        .as_ref()
-        .map(|existing| existing.title.clone())
-        .filter(|existing_title| !existing_title.is_empty())
-        .unwrap_or_else(|| stem.clone());
+    let title = resolve_video_title(existing_record.as_ref(), &stem);
 
     let data = VideoCreateData {
         path: file_path.to_string_lossy().to_string(),
@@ -976,6 +1062,26 @@ mod tests {
         let (files, failed) = get_all_files_with_progress(&missing, |_| {});
         assert!(files.is_empty());
         assert!(failed.contains(&missing));
+    }
+
+    #[test]
+    fn preserves_existing_title_and_uses_stem_for_new_video() {
+        let existing = VideoScanComparisonRecord {
+            id: 1,
+            path: "/a.mp4".to_string(),
+            title: "ユーザーが編集したタイトル".to_string(),
+            duration: 10,
+            size: 1,
+            width: 640,
+            height: 480,
+            fps: 30,
+            codec: "h264".to_string(),
+            modified_at: "2025-01-01T00:00:00.000Z".to_string(),
+            thumbnail_path: None,
+            chapter_thumbnails: Vec::new(),
+        };
+        assert_eq!(resolve_video_title(Some(&existing), "a"), "ユーザーが編集したタイトル");
+        assert_eq!(resolve_video_title(None, "a"), "a");
     }
 
     #[test]

@@ -4,11 +4,16 @@
 
 use crate::container::detect_container_kind;
 use crate::db::Db;
+use crate::network_mount;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tauri::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 
 const READ_CHUNK: usize = 1024 * 1024;
+/// 1 回のレスポンスでメモリへ読み込む最大バイト数。
+/// Tauri のカスタムプロトコルはレスポンスボディを一括で返すため、
+/// Range なし GET や `bytes=0-` で数 GB の動画を丸ごと確保しないよう分割して返す。
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -141,6 +146,17 @@ fn is_within(file_path: &Path, directory: &Path) -> bool {
     file_abs.starts_with(&dir_abs)
 }
 
+/// レスポンスで実際に返す範囲を決める。巨大なファイルは MAX_RESPONSE_BYTES で分割する。
+fn plan_response_range(has_range: bool, start: u64, end: u64, size: u64) -> (bool, u64) {
+    let is_partial = has_range || size > MAX_RESPONSE_BYTES;
+    let response_end = if is_partial {
+        std::cmp::min(end, start.saturating_add(MAX_RESPONSE_BYTES - 1))
+    } else {
+        end
+    };
+    (is_partial, response_end)
+}
+
 fn build_response(status: StatusCode, headers: HeaderMap, body: Vec<u8>) -> Response<Vec<u8>> {
     let mut builder = Response::builder().status(status);
     for (name, value) in headers.iter() {
@@ -234,7 +250,13 @@ pub fn serve_local_file(
         })
         .collect();
 
-    let allowed_lexical = roots.iter().any(|root| is_within(&lexical_path, root));
+    let allowed_lexical = roots.iter().any(|root| {
+        is_within(&lexical_path, root)
+            || network_mount::is_path_under_directory(
+                &lexical_path.to_string_lossy(),
+                &root.to_string_lossy(),
+            )
+    });
     if !allowed_lexical {
         return simple_response(StatusCode::FORBIDDEN);
     }
@@ -339,26 +361,25 @@ pub fn serve_local_file(
                 return build_response(StatusCode::NOT_MODIFIED, headers, Vec::new());
             }
 
-            if has_range {
+            let (is_partial, response_end) = plan_response_range(has_range, start, end, size);
+            if is_partial {
                 set_header(
                     &mut headers,
                     "Content-Range",
-                    format!("bytes {start}-{end}/{size}"),
+                    format!("bytes {start}-{response_end}/{size}"),
                 );
                 set_header(
                     &mut headers,
                     "Content-Length",
-                    (end - start + 1).to_string(),
+                    (response_end - start + 1).to_string(),
                 );
                 if is_head {
                     return build_response(StatusCode::PARTIAL_CONTENT, headers, Vec::new());
                 }
-                match read_range(&real_path, start, end) {
-                    Some(body) => {
-                        return build_response(StatusCode::PARTIAL_CONTENT, headers, body)
-                    }
-                    None => return simple_response(StatusCode::INTERNAL_SERVER_ERROR),
-                }
+                return match read_range(&real_path, start, response_end) {
+                    Some(body) => build_response(StatusCode::PARTIAL_CONTENT, headers, body),
+                    None => simple_response(StatusCode::INTERNAL_SERVER_ERROR),
+                };
             }
 
             set_header(&mut headers, "Content-Length", size.to_string());
@@ -373,3 +394,55 @@ pub fn serve_local_file(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_file_without_range_is_chunked() {
+        let size = MAX_RESPONSE_BYTES + 100;
+        let (is_partial, end) = plan_response_range(false, 0, size - 1, size);
+        assert!(is_partial);
+        assert_eq!(end, MAX_RESPONSE_BYTES - 1);
+    }
+
+    #[test]
+    fn huge_open_ended_range_is_clamped() {
+        let size = MAX_RESPONSE_BYTES * 4;
+        let (is_partial, end) = plan_response_range(true, 100, size - 1, size);
+        assert!(is_partial);
+        assert_eq!(end, 100 + MAX_RESPONSE_BYTES - 1);
+    }
+
+    #[test]
+    fn small_file_without_range_returns_full_body() {
+        let size = 1024;
+        let (is_partial, end) = plan_response_range(false, 0, size - 1, size);
+        assert!(!is_partial);
+        assert_eq!(end, size - 1);
+    }
+
+    #[test]
+    fn parses_byte_ranges() {
+        assert!(matches!(
+            parse_byte_range(None, 100),
+            RangeParse::Range { start: 0, end: 99 }
+        ));
+        assert!(matches!(
+            parse_byte_range(Some("bytes=10-"), 100),
+            RangeParse::Range { start: 10, end: 99 }
+        ));
+        assert!(matches!(
+            parse_byte_range(Some("bytes=10-19"), 100),
+            RangeParse::Range { start: 10, end: 19 }
+        ));
+        assert!(matches!(
+            parse_byte_range(Some("bytes=100-"), 100),
+            RangeParse::Unsatisfiable
+        ));
+        assert!(matches!(
+            parse_byte_range(Some("invalid"), 100),
+            RangeParse::Invalid
+        ));
+    }
+}

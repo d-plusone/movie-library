@@ -1770,7 +1770,7 @@ async fn convert_one_video(
         remux::verify_high_quality_video(ffmpeg_path, Path::new(&video.path), &output_path)
             .await?;
     }
-    let converted_video = scanner::process_file(shared, &output_path, true, None)
+    let converted_video = scanner::process_file(shared, &output_path, true, None, false)
         .await?
         .ok_or_else(|| "変換後の動画をライブラリへ登録できませんでした".to_string())?;
     shared
