@@ -47,14 +47,17 @@ export function ChapterDialog() {
 
   useEffect(() => {
     if (request === null || items.length === 0) return;
-    // request が変化したタイミングでのみ開始位置を初期化する
+    // request が変化したタイミング、または動画情報の解決後に開始位置を初期化する
     setIndex(Math.max(0, Math.min(request.startIndex, items.length - 1)));
-  }, [request]);
+  }, [request, video?.id, items.length]);
 
-  const goto = useCallback(
-    (next: number) => {
+  const step = useCallback(
+    (delta: number) => {
       if (items.length === 0) return;
-      setIndex(((next % items.length) + items.length) % items.length);
+      setIndex((current) => {
+        const next = current + delta;
+        return ((next % items.length) + items.length) % items.length;
+      });
     },
     [items.length],
   );
@@ -68,17 +71,17 @@ export function ChapterDialog() {
           break;
         case "ArrowLeft":
           e.preventDefault();
-          goto(index - 1);
+          step(-1);
           break;
         case "ArrowRight":
           e.preventDefault();
-          goto(index + 1);
+          step(1);
           break;
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [request, index, goto, ui]);
+  }, [request, step, ui.closeChapter]);
 
   if (request === null || video === null || items.length === 0) return null;
 
@@ -111,7 +114,7 @@ export function ChapterDialog() {
         <div className="chapter-dialog-content">
           <div className="chapter-viewer">
             <div className="chapter-navigation">
-              <button type="button" className="nav-btn prev-btn" title="前のサムネイル (←)" aria-label="前のサムネイル" onClick={() => goto(index - 1)}>
+              <button type="button" className="nav-btn prev-btn" title="前のサムネイル (←)" aria-label="前のサムネイル" onClick={() => step(-1)}>
                 ‹
               </button>
               <div className="current-chapter">
@@ -126,7 +129,7 @@ export function ChapterDialog() {
                   </div>
                 </div>
               </div>
-              <button type="button" className="nav-btn next-btn" title="次のサムネイル (→)" aria-label="次のサムネイル" onClick={() => goto(index + 1)}>
+              <button type="button" className="nav-btn next-btn" title="次のサムネイル (→)" aria-label="次のサムネイル" onClick={() => step(1)}>
                 ›
               </button>
             </div>

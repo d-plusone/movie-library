@@ -1877,6 +1877,8 @@ select option {
     height: 100%;
     min-height: 0;
     max-height: 100%;
+    /* 仮想スクロールのスペーサー入れ替えでブラウザがスクロール位置を補正しないようにする */
+    overflow-anchor: none;
 }
 
 .video-list.grid-view {
@@ -1901,13 +1903,25 @@ select option {
     flex-shrink: 1;
 }
 
+/* 仮想スクロールで描画範囲外の高さを確保するスペーサー */
+.virtual-spacer {
+    flex-shrink: 0;
+    pointer-events: none;
+}
+
+.grid-view .virtual-spacer {
+    grid-column: 1 / -1;
+}
+
 /* Video Item */
 .video-item {
     background: var(--bg-secondary);
     border-radius: 12px;
     overflow: hidden;
     cursor: pointer;
-    transition: all 0.3s ease;
+    /* height / width までアニメーションさせるとリサイズ時に仮想スクロールの実測値とズレるため対象を限定する */
+    transition: transform 0.3s ease, box-shadow 0.3s ease, border-color 0.3s ease,
+        background-color 0.3s ease, opacity 0.3s ease, outline-color 0.3s ease;
     box-shadow: 0 2px 8px var(--shadow-light);
     position: relative;
     border: 1px solid var(--border-color);

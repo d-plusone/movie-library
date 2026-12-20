@@ -251,7 +251,7 @@ impl Db {
         }
     }
 
-    /// SQLite の WAL をチェックポイントしてから、選んだ場所へ DB を複製する。
+    /// SQLite の Online Backup API で一貫性のあるスナップショットを保存先へ書き出す。
     pub fn backup_to(&self, destination: &str) -> Result<(), String> {
         let target = Path::new(destination);
         let source_abs = std::path::absolute(&self.path)
@@ -261,15 +261,18 @@ impl Db {
         if source_abs == target_abs {
             return Err("現在使用中のDBファイルと同じ場所には保存できません".to_string());
         }
-        self.checkpoint();
-        std::fs::copy(&self.path, target)
-            .map_err(|e| format!("データベースのバックアップに失敗しました: {e}"))?;
-        // WAL が残っている場合は -wal も複製する（チェックポイント済みなので通常は空）
-        let wal = self.path.with_extension("db-wal");
-        if wal.exists() {
-            let target_wal = target.with_extension("db-wal");
-            let _ = std::fs::copy(&wal, &target_wal);
+        if target.exists() {
+            std::fs::remove_file(target)
+                .map_err(|e| format!("既存のバックアップ先ファイルを削除できません: {e}"))?;
         }
+        let source = self.lock()?;
+        let mut destination_conn = rusqlite::Connection::open(target)
+            .map_err(|e| format!("バックアップ先DBを開けません: {e}"))?;
+        let backup = rusqlite::backup::Backup::new(&source, &mut destination_conn)
+            .map_err(|e| format!("バックアップを開始できません: {e}"))?;
+        backup
+            .run_to_completion(5, std::time::Duration::from_millis(10), None)
+            .map_err(|e| format!("データベースのバックアップに失敗しました: {e}"))?;
         Ok(())
     }
 
@@ -1301,14 +1304,6 @@ impl Db {
             (targets, true)
         };
         let _ = exists;
-        for (_, thumb, chapters) in &targets {
-            if let Some(t) = thumb {
-                let _ = std::fs::remove_file(t);
-            }
-            for chapter in safe_parse_chapter_thumbnails(chapters) {
-                let _ = std::fs::remove_file(&chapter.path);
-            }
-        }
         let mut conn = self.lock()?;
         let tx = conn
             .transaction()
@@ -1325,6 +1320,17 @@ impl Db {
             .map_err(|e| format!("ディレクトリの削除に失敗しました: {e}"))?;
         tx.commit()
             .map_err(|e| format!("ディレクトリの削除を確定できません: {e}"))?;
+        drop(conn);
+        // DB の削除が確定してからサムネイルを削除する
+        // （トランザクション失敗時にサムネイルだけ消えるのを防ぐ）
+        for (_, thumb, chapters) in &targets {
+            if let Some(t) = thumb {
+                let _ = std::fs::remove_file(t);
+            }
+            for chapter in safe_parse_chapter_thumbnails(chapters) {
+                let _ = std::fs::remove_file(&chapter.path);
+            }
+        }
         Ok(deleted == 1)
     }
 
@@ -1860,6 +1866,23 @@ mod tests {
                 .as_deref(),
             Some("2023-12-02T12:10:00.000Z")
         );
+    }
+
+    #[test]
+    fn backup_to_writes_consistent_database_and_overwrites_existing_target() {
+        let (db, dir) = test_db();
+        db.add_video(&sample_video("/lib/a.mp4")).unwrap();
+        let target = dir.join("backup.db");
+        // 既存ファイルがある状態でも上書きできること
+        std::fs::write(&target, b"old").unwrap();
+        db.backup_to(&target.to_string_lossy()).unwrap();
+
+        let conn = rusqlite::Connection::open(&target).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM videos", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

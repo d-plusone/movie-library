@@ -57,6 +57,10 @@ export function CustomThumbnailDialog() {
     previewGenerationActiveRef.current = ui.customThumbVideoId !== null;
     return () => {
       previewGenerationActiveRef.current = false;
+      if (tooltipTimerRef.current !== null) {
+        window.clearTimeout(tooltipTimerRef.current);
+        tooltipTimerRef.current = null;
+      }
       const paths = [...previewPathsRef.current];
       previewPathsRef.current.clear();
       void Promise.allSettled(

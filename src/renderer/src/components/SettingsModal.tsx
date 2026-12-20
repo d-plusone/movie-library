@@ -32,10 +32,10 @@ export function SettingsModal() {
   const [thumbnailQuality, setThumbnailQuality] = useState("1");
   const [thumbnailSize, setThumbnailSize] = useState<string>("1280x720");
   const [screenshotDir, setScreenshotDir] = useState("");
-  // テーマは「保存」確定までは Context に書き込まない編集中ドラフト。
-  // 従来は select が setTheme を直接呼んで即時反映＋localStorage 書き込みされ、
-  // キャンセル/×で閉じてもテーマだけ戻らない不整合があった。
+  // テーマとフィルタ保存設定は「保存」確定までは Context に書き込まない編集中ドラフト。
+  // 以前は閉じるだけでテーマ変更や保存済みフィルタの削除まで確定してしまっていた。
   const [draftTheme, setDraftTheme] = useState<Theme>("dark");
+  const [draftSaveEnabled, setDraftSaveEnabled] = useState(true);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(modalRef, ui.settingsOpen);
@@ -58,12 +58,14 @@ export function SettingsModal() {
   useEffect(() => {
     if (!ui.settingsOpen) return;
     setDraftTheme(theme);
+    setDraftSaveEnabled(filtersState.saveEnabled);
     setPlaybackMode(localStorage.getItem("playbackMode") === "external" ? "external" : "internal");
     setSaveWatchProgress(localStorage.getItem("saveWatchProgress") !== "false");
     setThumbnailQuality(localStorage.getItem("thumbnailQuality") ?? "1");
     setThumbnailSize(localStorage.getItem("thumbnailSize") ?? "1280x720");
     const storedDir = localStorage.getItem("screenshotDir")?.trim() ?? "";
     setScreenshotDir(storedDir !== "" && storedDir !== "~/Pictures" ? storedDir : "");
+    // 開いた時点の値をドラフトへ取り込むための処理（編集中は再実行しない）
   }, [ui.settingsOpen]);
 
   // オーナープログレスが進行中はモーダルを閉じられない（旧挙動）。
@@ -126,9 +128,8 @@ export function SettingsModal() {
     try {
       const selected = await ipc().selectScreenshotDir();
       if (selected === null) return;
-      localStorage.setItem("screenshotDir", selected);
       setScreenshotDir(selected);
-      notify(`スクリーンショット保存先: ${selected}`, "success");
+      notify(`スクリーンショット保存先を選択しました: ${selected}`, "success");
     } catch (e) {
       notify(
         `フォルダの選択に失敗しました (${e instanceof Error ? e.message : String(e)})`,
@@ -163,7 +164,15 @@ export function SettingsModal() {
     localStorage.setItem("saveWatchProgress", String(saveWatchProgress));
     localStorage.setItem("thumbnailQuality", thumbnailQuality);
     localStorage.setItem("thumbnailSize", thumbnailSize);
-    filtersState.setSaveEnabled(filtersState.saveEnabled);
+    const trimmedScreenshotDir = screenshotDir.trim();
+    if (trimmedScreenshotDir === "") {
+      localStorage.removeItem("screenshotDir");
+    } else {
+      localStorage.setItem("screenshotDir", trimmedScreenshotDir);
+    }
+    if (draftSaveEnabled !== filtersState.saveEnabled) {
+      filtersState.setSaveEnabled(draftSaveEnabled);
+    }
 
     const quality = parseInt(thumbnailQuality, 10);
     const [widthText, heightText] = thumbnailSize.split("x");
@@ -267,8 +276,8 @@ export function SettingsModal() {
                   type="checkbox"
                   id="saveFilterState"
                   className="setting-checkbox"
-                  checked={filtersState.saveEnabled}
-                  onChange={(e) => filtersState.setSaveEnabled(e.target.checked)}
+                  checked={draftSaveEnabled}
+                  onChange={(e) => setDraftSaveEnabled(e.target.checked)}
                 />
                 フィルタリング状態を保存する
               </label>

@@ -192,11 +192,15 @@ pub async fn generate_thumbnails<T: ThumbnailTarget>(
         chapter_results.into_iter().flatten().collect();
 
     let main_str = main_thumbnail_path.to_string_lossy().to_string();
-    shared.db.update_thumbnail_fields(
+    if !shared.db.update_thumbnail_fields(
         video_id,
         Some(&main_str),
         Some(&chapter_thumbnails),
-    );
+    ) {
+        return Err(format!(
+            "サムネイル情報をDBへ保存できませんでした (video_id: {video_id})"
+        ));
+    }
 
     Ok(ThumbnailResult {
         main_thumbnail: main_str,

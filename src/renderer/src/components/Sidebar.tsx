@@ -10,6 +10,7 @@ import {
   type FilterFacets,
   type SortField,
 } from "../lib/filters";
+import { basename } from "../lib/format";
 import { useFilters } from "../state/FilterContext";
 import { useNotify } from "../state/NotificationContext";
 import { useUi } from "../state/UiContext";
@@ -23,10 +24,6 @@ const SORT_FIELDS: ReadonlyArray<{ value: SortField; label: string }> = [
   { value: "rating", label: "評価" },
   { value: "addedAt", label: "追加日" },
 ];
-
-function basename(path: string): string {
-  return path.split(/[/\\]/).pop() || path;
-}
 
 export function Sidebar({ facets }: { facets: FilterFacets }) {
   const qc = useQueryClient();
@@ -290,7 +287,10 @@ export function Sidebar({ facets }: { facets: FilterFacets }) {
                 tabIndex={0}
                 onClick={() => filtersState.toggleTag(tag.name)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") filtersState.toggleTag(tag.name);
+                  if (e.key !== "Enter" && e.key !== " ") return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  filtersState.toggleTag(tag.name);
                 }}
               >
                 <span className="tag-name">{tag.name}</span>
@@ -420,9 +420,11 @@ export function Sidebar({ facets }: { facets: FilterFacets }) {
                     filtersState.toggleDirectory(directory.path);
                   }}
                   onKeyDown={(e) => {
+                    if (e.key !== "Enter" && e.key !== " ") return;
+                    e.preventDefault();
+                    e.stopPropagation();
                     if (unavailable) return;
-                    if (e.key === "Enter" || e.key === " ")
-                      filtersState.toggleDirectory(directory.path);
+                    filtersState.toggleDirectory(directory.path);
                   }}
                 >
                   <span className="directory-path" title={directory.path}>
@@ -485,8 +487,10 @@ export function Sidebar({ facets }: { facets: FilterFacets }) {
                 tabIndex={0}
                 onClick={() => filtersState.toggleResolution(option.label)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ")
-                    filtersState.toggleResolution(option.label);
+                  if (e.key !== "Enter" && e.key !== " ") return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  filtersState.toggleResolution(option.label);
                 }}
               >
                 <span className="filter-option-name">{option.label}</span>
@@ -525,8 +529,10 @@ export function Sidebar({ facets }: { facets: FilterFacets }) {
                 tabIndex={0}
                 onClick={() => filtersState.toggleCodec(option.label)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ")
-                    filtersState.toggleCodec(option.label);
+                  if (e.key !== "Enter" && e.key !== " ") return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  filtersState.toggleCodec(option.label);
                 }}
               >
                 <span className="filter-option-name">{option.label}</span>

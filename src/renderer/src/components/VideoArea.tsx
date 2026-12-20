@@ -1,11 +1,11 @@
 /**
- * 動画エリア: 表示切替・クイック一括タグ・件数表示・段階描画リスト
+ * 動画エリア: 表示切替・クイック一括タグ・件数表示・仮想スクロールリスト
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { RefObject } from "react";
 import { ipc, queryKeys } from "../api/ipc";
-import { useIncrementalRender } from "../lib/hooks";
+import { useVirtualRender } from "../lib/hooks";
 import { useFilters } from "../state/FilterContext";
 import { useNotify } from "../state/NotificationContext";
 import { useProgress } from "../state/ProgressContext";
@@ -55,10 +55,15 @@ export function VideoArea({ videos, listRef }: VideoAreaProps) {
   const applyingRef = useRef(false);
   const repairingThumbnailIdsRef = useRef<Set<number>>(new Set());
 
-  const { count, sentinelRef, ensure } = useIncrementalRender(videos.length);
-  const selectedVisibleVideos = ui.selectedVideoOrder
-    .map((videoId) => videos.find((video) => video.id === videoId))
-    .filter((video): video is Video => video !== undefined);
+  const { startIndex, endIndex, topSpacer, bottomSpacer, revealIndex } =
+    useVirtualRender(videos, view, gridColumns, listRef);
+  const selectedVisibleVideos = useMemo(() => {
+    if (ui.selectedVideoOrder.length === 0) return [];
+    const byId = new Map(videos.map((video) => [video.id, video]));
+    return ui.selectedVideoOrder
+      .map((videoId) => byId.get(videoId))
+      .filter((video): video is Video => video !== undefined);
+  }, [videos, ui.selectedVideoOrder]);
   const selectedCount = selectedVisibleVideos.length;
   const selectedConversionCandidateVideos = selectedVisibleVideos.filter(
     (video) => video.internalPlayable === false,
@@ -85,11 +90,11 @@ export function VideoArea({ videos, listRef }: VideoAreaProps) {
     if (ui.selectedVideoIds.size === 0) selectionAnchorIndexRef.current = null;
   }, [ui.selectedVideoIds.size]);
 
-  // キーボードナビゲーション用に App 側へ ensure を公開
+  // キーボードナビゲーション用に App 側へ revealIndex を公開
   useEffect(() => {
-    ui.registerEnsure(ensure);
+    ui.registerEnsure(revealIndex);
     return () => ui.registerEnsure(null);
-  }, [ensure, ui]);
+  }, [revealIndex, ui.registerEnsure]);
 
   const applyQuickBulkTag = async (): Promise<void> => {
     if (applyingRef.current) return;
@@ -139,25 +144,30 @@ export function VideoArea({ videos, listRef }: VideoAreaProps) {
     }
   };
 
-  const toggleVideoSelection = (
-    videoId: number,
-    index: number,
-    gesture: VideoSelectionGesture,
-  ): void => {
-    const rangeStart = selectionAnchorIndexRef.current;
-    if (gesture.shiftKey && rangeStart !== null) {
-      const start = Math.min(rangeStart, index);
-      const end = Math.max(rangeStart, index);
-      const rangeIds = videos.slice(start, end + 1).map((video) => video.id);
-      const nextIds = gesture.ctrlKey || gesture.metaKey
-        ? [...ui.selectedVideoOrder, ...rangeIds]
-        : rangeIds;
-      ui.setVideoSelection(nextIds);
-    } else {
-      ui.toggleVideoSelection(videoId);
-    }
-    selectionAnchorIndexRef.current = index;
-  };
+  const toggleVideoSelection = useCallback(
+    (videoId: number, index: number, gesture: VideoSelectionGesture): void => {
+      const rangeStart = selectionAnchorIndexRef.current;
+      if (gesture.shiftKey && rangeStart !== null) {
+        const start = Math.min(rangeStart, index);
+        const end = Math.max(rangeStart, index);
+        const rangeIds = videos.slice(start, end + 1).map((video) => video.id);
+        const nextIds =
+          gesture.ctrlKey || gesture.metaKey
+            ? [...ui.selectedVideoOrder, ...rangeIds]
+            : rangeIds;
+        ui.setVideoSelection(nextIds);
+      } else {
+        ui.toggleVideoSelection(videoId);
+      }
+      selectionAnchorIndexRef.current = index;
+    },
+    [
+      videos,
+      ui.selectedVideoOrder,
+      ui.setVideoSelection,
+      ui.toggleVideoSelection,
+    ],
+  );
 
   const removeSelectedTag = async (tagName: string): Promise<void> => {
     setTagRemovalAction(tagName);
@@ -390,27 +400,52 @@ export function VideoArea({ videos, listRef }: VideoAreaProps) {
     }
   };
 
-  const handleDragStart = (videoId: number): void => {
+  const handleDragStart = useCallback((videoId: number): void => {
     setDraggingVideoId(videoId);
     setDragOverVideoId(null);
-  };
+  }, []);
 
-  const handleDragOver = (videoId: number): void => {
-    if (videoId !== draggingVideoId) setDragOverVideoId(videoId);
-  };
+  const handleDragOver = useCallback(
+    (videoId: number): void => {
+      if (videoId !== draggingVideoId) {
+        setDragOverVideoId((current) =>
+          current === videoId ? current : videoId,
+        );
+      }
+    },
+    [draggingVideoId],
+  );
 
-  const handleDrop = (videoId: number): void => {
-    if (draggingVideoId !== null) {
-      ui.reorderVideoSelection(draggingVideoId, videoId);
-    }
+  const handleDrop = useCallback(
+    (videoId: number): void => {
+      if (draggingVideoId !== null) {
+        ui.reorderVideoSelection(draggingVideoId, videoId);
+      }
+      setDraggingVideoId(null);
+      setDragOverVideoId(null);
+    },
+    [draggingVideoId, ui.reorderVideoSelection],
+  );
+
+  const handleDragEnd = useCallback((): void => {
     setDraggingVideoId(null);
     setDragOverVideoId(null);
-  };
+  }, []);
 
-  const handleDragEnd = (): void => {
-    setDraggingVideoId(null);
-    setDragOverVideoId(null);
-  };
+  const handleSelect = useCallback(
+    (video: Video, index: number): void => {
+      ui.setSelectedIndex(index);
+      ui.openDetails(video.id);
+    },
+    [ui.setSelectedIndex, ui.openDetails],
+  );
+
+  const handlePlay = useCallback(
+    (video: Video): void => {
+      ui.openPlayer(video.id);
+    },
+    [ui.openPlayer],
+  );
 
   const repairThumbnailAfterLoadError = useCallback(
     async (videoId: number): Promise<boolean> => {
@@ -658,30 +693,43 @@ export function VideoArea({ videos, listRef }: VideoAreaProps) {
           <div className="no-videos-message">表示する動画がありません</div>
         ) : (
           <>
-            {videos.slice(0, count).map((video, index) => (
-              <VideoItem
-                key={video.id}
-                video={video}
-                index={index}
-                view={view}
-                selected={index === ui.selectedIndex}
-                bulkSelected={ui.selectedVideoIds.has(video.id)}
-                dragging={draggingVideoId === video.id}
-                dragOver={dragOverVideoId === video.id}
-                onSelect={(selected) => {
-                  ui.setSelectedIndex(index);
-                  ui.openDetails(selected.id);
-                }}
-                onToggleBulkSelection={toggleVideoSelection}
-                onDragStart={handleDragStart}
-                onDragOver={handleDragOver}
-                onDrop={handleDrop}
-                onDragEnd={handleDragEnd}
-                onPlay={(selected) => ui.openPlayer(selected.id)}
-                onThumbnailLoadError={repairThumbnailAfterLoadError}
+            {topSpacer > 0 && (
+              <div
+                className="virtual-spacer"
+                style={{ height: topSpacer }}
+                aria-hidden="true"
               />
-            ))}
-            {count < videos.length && <div ref={sentinelRef} className="virtual-scroll-sentinel" />}
+            )}
+            {videos.slice(startIndex, endIndex).map((video, offset) => {
+              const index = startIndex + offset;
+              return (
+                <VideoItem
+                  key={video.id}
+                  video={video}
+                  index={index}
+                  view={view}
+                  selected={index === ui.selectedIndex}
+                  bulkSelected={ui.selectedVideoIds.has(video.id)}
+                  dragging={draggingVideoId === video.id}
+                  dragOver={dragOverVideoId === video.id}
+                  onSelect={handleSelect}
+                  onToggleBulkSelection={toggleVideoSelection}
+                  onDragStart={handleDragStart}
+                  onDragOver={handleDragOver}
+                  onDrop={handleDrop}
+                  onDragEnd={handleDragEnd}
+                  onPlay={handlePlay}
+                  onThumbnailLoadError={repairThumbnailAfterLoadError}
+                />
+              );
+            })}
+            {bottomSpacer > 0 && (
+              <div
+                className="virtual-spacer"
+                style={{ height: bottomSpacer }}
+                aria-hidden="true"
+              />
+            )}
           </>
         )}
       </div>

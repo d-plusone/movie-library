@@ -434,7 +434,7 @@ where
 /// 検証（全バイト比較）の進み具合も含めて進捗を報告する。
 pub async fn delete_videos<F>(
     shared: &Arc<Shared>,
-    watcher: &crate::watcher::WatcherService,
+    watcher: &Arc<crate::watcher::WatcherService>,
     requests: &[DeleteVideoRequest],
     move_to_trash: bool,
     on_progress: F,
@@ -449,7 +449,7 @@ where
     let results = run_delete_concurrent(requests_owned.len(), |index| {
         let request = requests_owned[index].clone();
         let shared_clone = shared.clone();
-        let watcher = watcher;
+        let watcher = watcher.clone();
         let mounts_clone = mounts.clone();
         let on_progress_clone = on_progress.clone();
         async move {
@@ -466,15 +466,20 @@ where
                     });
                 }) as Arc<dyn Fn(String, Option<i64>) + Send + Sync>
             };
-            let result = delete_one_duplicate(
-                &shared_clone,
-                watcher,
-                &request,
-                move_to_trash,
-                &mounts_clone,
-                &reporter,
-            );
-            result
+            // 全バイト比較やゴミ箱移動は同期 I/O なので blocking pool へ逃がし、
+            // チャンク内の削除を実際に並列実行する。
+            tokio::task::spawn_blocking(move || {
+                delete_one_duplicate(
+                    &shared_clone,
+                    watcher.as_ref(),
+                    &request,
+                    move_to_trash,
+                    mounts_clone.as_slice(),
+                    &reporter,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("削除処理が中断されました: {error}")))
         }
     })
     .await;
@@ -549,7 +554,7 @@ fn delete_one_duplicate(
 /// ライブラリから選択した動画をファイルごと削除する（検証なし）。
 pub async fn delete_library_videos<F>(
     shared: &Arc<Shared>,
-    watcher: &crate::watcher::WatcherService,
+    watcher: &Arc<crate::watcher::WatcherService>,
     video_ids: &[i64],
     move_to_trash: bool,
     mut on_progress: F,
@@ -571,9 +576,21 @@ where
     let results = run_delete_concurrent(video_ids.len(), |index| {
         let video_id = video_ids[index];
         let shared_clone = shared.clone();
+        let watcher = watcher.clone();
         let mounts_clone = mounts.clone();
         async move {
-            delete_one_library_video(&shared_clone, None, video_id, move_to_trash, &mounts_clone)
+            // 失敗時に予約済みの expected_file_removal を解除できるよう watcher を渡す
+            tokio::task::spawn_blocking(move || {
+                delete_one_library_video(
+                    &shared_clone,
+                    Some(watcher.as_ref()),
+                    video_id,
+                    move_to_trash,
+                    mounts_clone.as_slice(),
+                )
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("削除処理が中断されました: {error}")))
         }
     })
     .await;

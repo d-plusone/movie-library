@@ -11,7 +11,9 @@ use crate::state::Shared;
 use crate::thumbnail;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -67,18 +69,39 @@ impl WatcherService {
             health_check_started: std::sync::atomic::AtomicBool::new(false),
             expected_file_removals: Mutex::new(HashMap::new()),
         });
-        // notify イベントを受け取り、個別タスクで処理する
-        let service_clone = service.clone();
-        tauri::async_runtime::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                let svc = service_clone.clone();
-                tauri::async_runtime::spawn(async move {
+
+        // パスごとに同じワーカーへ振り分けて直列処理する。
+        // 1 イベントごとに無制限に spawn すると、Added と Removed の完了順が入れ替わって
+        // 削除済みファイルが DB に残ったり、大量コピー時に処理が溢れたりするため。
+        const WATCH_WORKERS: usize = 4;
+        let mut workers: Vec<tokio::sync::mpsc::UnboundedSender<WatchMsg>> =
+            Vec::with_capacity(WATCH_WORKERS);
+        for _ in 0..WATCH_WORKERS {
+            let (worker_tx, mut worker_rx) =
+                tokio::sync::mpsc::unbounded_channel::<WatchMsg>();
+            let svc = service.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(msg) = worker_rx.recv().await {
                     match msg {
                         WatchMsg::Added(path) => svc.handle_added(path).await,
                         WatchMsg::Removed(path) => svc.handle_removed(path).await,
                         WatchMsg::RemovedDir(path) => svc.handle_removed_dir(path).await,
                     }
-                });
+                }
+            });
+            workers.push(worker_tx);
+        }
+        tauri::async_runtime::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                let path = match &msg {
+                    WatchMsg::Added(path)
+                    | WatchMsg::Removed(path)
+                    | WatchMsg::RemovedDir(path) => path,
+                };
+                let mut hasher = DefaultHasher::new();
+                path.hash(&mut hasher);
+                let index = (hasher.finish() as usize) % workers.len();
+                let _ = workers[index].send(msg);
             }
         });
         service
@@ -517,21 +540,6 @@ impl WatcherService {
         }
     }
 
-    pub fn probe_spawn(self: &Arc<Self>, dir_path: String) {
-        if self.availability_of(&dir_path).is_some() {
-            return;
-        }
-        let svc = self.clone();
-        tauri::async_runtime::spawn(async move {
-            if svc.is_directory_available(Path::new(&dir_path)).await {
-                svc.set_availability(&dir_path, "online");
-                return;
-            }
-            svc.handle_directory_unavailable(&dir_path, "initial check failed")
-                .await;
-        });
-    }
-
     async fn handle_unreachable_path(self: &Arc<Self>, target_path: &Path) {
         let target_str = target_path.to_string_lossy().to_string();
         let Some(owner) = self.find_registered_directory_owner(&target_str).await else {
@@ -861,6 +869,13 @@ impl WatcherService {
             }
             return;
         }
+        // 監視イベント完了時点で再度ファイルの有無を確認し、
+        // Added 処理と競合して削除済みファイルが登録されるのを防ぐ。
+        if let Ok(metadata) = tokio::fs::metadata(&file_path).await {
+            if metadata.is_file() {
+                return;
+            }
+        }
         let basename = file_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -869,8 +884,9 @@ impl WatcherService {
             "watch-progress",
             ProgressEvent::silent_progress(0, 1, format!("動画を削除中: {basename}")),
         );
-        let _ = self.shared.db.remove_video_by_path(&file_str);
-        self.emit("video-removed", file_str.clone());
+        if self.shared.db.remove_video_by_path(&file_str) {
+            self.emit("video-removed", file_str.clone());
+        }
         self.emit_progress(
             "watch-progress",
             ProgressEvent::done(format!("動画が削除されました: {basename}"), "info"),

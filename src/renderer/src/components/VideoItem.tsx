@@ -2,7 +2,7 @@
  * 動画アイテム（グリッドカード / リスト行）。
  * グリッドではホバー中にチャプターサムネイルを自動巡回する。
  */
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   formatDate,
   formatDuration,
@@ -41,7 +41,7 @@ export interface VideoItemProps {
   onThumbnailLoadError: (videoId: number) => Promise<boolean> | void;
 }
 
-export function VideoItem({
+export const VideoItem = memo(function VideoItem({
   video,
   index,
   view,
@@ -333,4 +333,4 @@ export function VideoItem({
       </div>
     </div>
   );
-}
+});

@@ -44,7 +44,7 @@ export function ContainerCheckModal() {
   // UiContext へモーダル開閉状態を反映する（グローバルなキーボードナビゲーション抑制用）
   useEffect(() => {
     ui.setContainerCheckOpen(open);
-  }, [open, ui]);
+  }, [open, ui.setContainerCheckOpen]);
 
   // 進捗リスナーはモーダル生存中のみ張る
   useEffect(() => {

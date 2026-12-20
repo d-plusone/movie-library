@@ -9,20 +9,10 @@ import {
   formatDuration,
   formatFileSize,
   formatFps,
-  parseDateTimeValue,
-  pathToFileUrl,
 } from "../lib/format";
+import { PLACEHOLDER_THUMBNAIL, thumbnailUrl } from "../lib/thumbnails";
 import { useNotify } from "../state/NotificationContext";
 import { useUi } from "../state/UiContext";
-import type { Video } from "../types";
-
-const PLACEHOLDER_THUMBNAIL =
-  "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMzIwIiBoZWlnaHQ9IjE4MCIgdmlld0JveD0iMCAwIDMyMCAxODAiIGZpbGw9Im5vbmUiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+CjxyZWN0IHdpZHRoPSIzMjAiIGhlaWdodD0iMTgwIiBmaWxsPSIjRjVGNUY3Ii8+CjxwYXRoIGQ9Ik0xMjggNzJMMTkyIDEwOEwxMjggMTQ0VjcyWiIgZmlsbD0iIzk5OTk5OSIvPgo8L3N2Zz4K";
-
-function thumbUrl(video: Video, path: string): string {
-  const version = parseDateTimeValue(video.updatedAt);
-  return `${pathToFileUrl(path)}?t=${version}`;
-}
 
 export function DetailsPanel() {
   const qc = useQueryClient();
@@ -215,7 +205,7 @@ export function DetailsPanel() {
           <div className="main-thumbnail">
             <img
               id="detailsMainThumbnail"
-              src={video.thumbnailPath ? thumbUrl(video, video.thumbnailPath) : PLACEHOLDER_THUMBNAIL}
+              src={video.thumbnailPath ? thumbnailUrl(video, video.thumbnailPath) : PLACEHOLDER_THUMBNAIL}
               alt={video.title}
               onClick={() => ui.openChapter({ videoId: video.id, startIndex: 0 })}
             />
@@ -259,7 +249,7 @@ export function DetailsPanel() {
                   data-timestamp={chapter.timestamp}
                   onClick={() => ui.openChapter({ videoId: video.id, startIndex: index + 1 })}
                 >
-                  <img src={thumbUrl(video, chapter.path)} alt={`Chapter ${index + 1}`} loading="lazy" />
+                  <img src={thumbnailUrl(video, chapter.path)} alt={`Chapter ${index + 1}`} loading="lazy" />
                 </div>
               ))}
             </div>
@@ -306,6 +296,7 @@ export function DetailsPanel() {
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
+                      e.stopPropagation();
                       void ratingMutation.mutateAsync(value);
                     }
                   }}

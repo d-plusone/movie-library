@@ -83,14 +83,20 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => media.removeEventListener("change", onChange);
   }, [theme]);
 
+  const toggleTheme = useCallback(() => {
+    // system の場合は実際に適用されているテーマを基準に切り替える
+    const resolved =
+      theme === "system" ? (prefersDark() ? "dark" : "light") : theme;
+    applyTheme(resolved === "dark" ? "light" : "dark");
+  }, [theme, applyTheme]);
+
   const value = useMemo<ThemeContextValue>(
     () => ({
       theme,
       setTheme,
-      toggleTheme: () =>
-        applyTheme(theme === "dark" ? "light" : "dark"),
+      toggleTheme,
     }),
-    [theme, setTheme, applyTheme],
+    [theme, setTheme, toggleTheme],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

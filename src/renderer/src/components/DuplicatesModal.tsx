@@ -2,7 +2,7 @@
  * 重複動画検索モーダル
  * 開いた時点で検索を開始し、部分ハッシュ一致グループを表示する。
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ipc, queryKeys } from "../api/ipc";
 import { formatDuration, formatFileSize, pathToFileUrl } from "../lib/format";
@@ -282,7 +282,10 @@ export function DuplicatesModal() {
     (entry) => entry.id === "delete-progress" && !entry.completed,
   );
 
-  const directoryGroups = buildDirectoryDuplicateGroups(groups);
+  const directoryGroups = useMemo(
+    () => buildDirectoryDuplicateGroups(groups),
+    [groups],
+  );
 
   useEffect(() => {
     setDirectoryTargets((current) => {

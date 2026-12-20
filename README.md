@@ -189,8 +189,9 @@ pnpm build:renderer
 # 型チェック（単一 tsconfig で renderer / tests をカバー）
 pnpm type-check
 
-# ユニットテスト
-pnpm test                                     # TypeScript (Vitest)
+# ユニットテスト（Node/jsdom。純粋ロジック〜Context・コンポーネント・App統合まで）
+pnpm test                                     # 1回実行（TypeScript / Vitest）
+pnpm test:watch                               # ファイル変更を監視して自動再実行
 cargo test --manifest-path src-tauri/Cargo.toml   # Rust
 
 # パッケージビルド（ffmpeg/ffprobe の配置とフロントビルドを自動実行）
@@ -246,7 +247,7 @@ movie-library/
 │   ├── capabilities/      # Tauri パーミッション定義
 │   ├── resources/         # ffmpeg/ffprobe のステージング先（ビルド時に配置）
 │   └── tauri.conf.json    # Tauri 設定
-├── tests/                 # Vitest ユニットテスト（renderer の純粋ロジック）
+├── tests/                 # Vitest テスト（純粋ロジック / Context / コンポーネント / App統合）
 ├── scripts/               # prepare-tauri-binaries / バージョン管理スクリプト
 ├── vite.config.ts         # Vite 設定（root は src/renderer）
 └── .github/workflows/     # CI/CDワークフロー

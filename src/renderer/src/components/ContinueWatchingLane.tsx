@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import { formatDuration, parseDateTimeValue } from "../lib/format";
 import { useFocusTrap } from "../lib/hooks";
 import { PLACEHOLDER_THUMBNAIL, thumbnailUrl } from "../lib/thumbnails";
@@ -19,13 +19,17 @@ export function ContinueWatchingLane({ videos, onPlay }: ContinueWatchingLanePro
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(dialogRef, ui.continueWatchingOpen);
 
-  const resumable = videos
-    .filter((video) => {
-      const position = video.watchPosition ?? 0;
-      const duration = video.duration ?? 0;
-      return position > 0 && duration > 0 && position < duration * 0.95;
-    })
-    .sort((a, b) => watchedSortValue(b) - watchedSortValue(a))
+  const resumable = useMemo(
+    () =>
+      videos
+        .filter((video) => {
+          const position = video.watchPosition ?? 0;
+          const duration = video.duration ?? 0;
+          return position > 0 && duration > 0 && position < duration * 0.95;
+        })
+        .sort((a, b) => watchedSortValue(b) - watchedSortValue(a)),
+    [videos],
+  );
 
   if (resumable.length === 0) return null;
 

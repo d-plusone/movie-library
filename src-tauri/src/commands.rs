@@ -266,11 +266,15 @@ async fn regenerate_main_thumbnail_at(
         false,
     )
     .await?;
-    shared.db.update_thumbnail_fields(
+    if !shared.db.update_thumbnail_fields(
         video_id,
         Some(&output_path.to_string_lossy()),
         None,
-    );
+    ) {
+        return Err(format!(
+            "サムネイル情報をDBへ保存できませんでした (video_id: {video_id})"
+        ));
+    }
     shared.db.get_video(video_id)
 }
 
@@ -485,23 +489,52 @@ pub fn remove_directory(state: State<'_, AppState>, path: String) -> Result<bool
 }
 
 #[tauri::command]
-pub fn get_directory_statuses(
+pub async fn get_directory_statuses(
     state: State<'_, AppState>,
 ) -> Result<HashMap<String, String>, String> {
     let directories = state.shared.db.get_directories()?;
     let snapshot = state.watcher.status_snapshot();
     let mut statuses: HashMap<String, String> = HashMap::new();
+    let mut unknown_paths: Vec<String> = Vec::new();
+
     for directory in directories {
         match snapshot.get(&directory.path) {
             Some(status) => {
                 statuses.insert(directory.path.clone(), status.clone());
             }
             None => {
-                state.watcher.probe_spawn(directory.path.clone());
-                statuses.insert(directory.path.clone(), "online".to_string());
+                unknown_paths.push(directory.path.clone());
             }
         }
     }
+
+    // 状態未確定のディレクトリは実際にアクセス可否を確認する。
+    // （以前は無条件に online を返していたため、切断中の NAS も選択可能に見えていた）
+    let checks = futures::future::join_all(unknown_paths.iter().map(|path| {
+        let watcher = state.watcher.clone();
+        let path = path.clone();
+        async move {
+            let available = watcher
+                .is_directory_available(Path::new(&path))
+                .await;
+            (path, available)
+        }
+    }))
+    .await;
+
+    for (path, available) in checks {
+        if available {
+            state.watcher.set_availability(&path, "online");
+            statuses.insert(path, "online".to_string());
+        } else {
+            state
+                .watcher
+                .handle_directory_unavailable(&path, "initial status check failed")
+                .await;
+            statuses.insert(path, "offline".to_string());
+        }
+    }
+
     Ok(statuses)
 }
 
@@ -1105,6 +1138,23 @@ pub async fn repair_thumbnail(
     }
 
     let result = async {
+        // この future がキャンセル・panic で drop されても pending フラグを必ず解除する
+        struct PendingRepairGuard {
+            shared: Arc<Shared>,
+            video_id: i64,
+        }
+        impl Drop for PendingRepairGuard {
+            fn drop(&mut self) {
+                if let Ok(mut set) = self.shared.pending_thumbnail_repairs.lock() {
+                    set.remove(&self.video_id);
+                }
+            }
+        }
+        let _guard = PendingRepairGuard {
+            shared: state.shared.clone(),
+            video_id,
+        };
+
         let Some(video) = state.shared.db.get_video(video_id)? else {
             return Ok(false);
         };
@@ -1162,9 +1212,6 @@ pub async fn repair_thumbnail(
     }
     .await;
 
-    if let Ok(mut set) = state.shared.pending_thumbnail_repairs.lock() {
-        set.remove(&video_id);
-    }
     result
 }
 
@@ -1214,24 +1261,38 @@ pub fn delete_preview_thumbnail(
     state: State<'_, AppState>,
     preview_path: String,
 ) -> Result<bool, String> {
-    let preview_dir_abs = std::path::absolute(&state.shared.preview_temp_dir)
-        .unwrap_or_else(|_| state.shared.preview_temp_dir.clone());
-    let target_abs = std::path::absolute(&preview_path).unwrap_or_else(|_| PathBuf::from(&preview_path));
-    let name = Path::new(&preview_path)
+    let preview_dir_abs = match std::fs::canonicalize(&state.shared.preview_temp_dir) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    let requested = Path::new(&preview_path);
+    let name = requested
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let ext_ok = Path::new(&preview_path)
+    let ext_ok = requested
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase() == "jpg")
         .unwrap_or(false);
-    if !target_abs.starts_with(&preview_dir_abs)
-        || !name.starts_with("movie-library-preview-")
-        || !ext_ok
-    {
+    if !name.starts_with("movie-library-preview-") || !ext_ok {
         return Err("Invalid preview thumbnail path".to_string());
     }
-    match std::fs::remove_file(&preview_path) {
+    // 親ディレクトリを canonicalize して `..` や symlink で preview ディレクトリ外へ
+    // 抜けないことを確認する（file 名自体は検証済みのものを付け直す）。
+    let parent = requested
+        .parent()
+        .ok_or_else(|| "Invalid preview thumbnail path".to_string())?;
+    let parent_abs = match std::fs::canonicalize(parent) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !parent_abs.starts_with(&preview_dir_abs) {
+        return Err("Invalid preview thumbnail path".to_string());
+    }
+    let target_path = parent_abs.join(&name);
+    match std::fs::remove_file(&target_path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.to_string()),

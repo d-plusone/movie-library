@@ -4,6 +4,7 @@
  */
 import type { QueryClient } from "@tanstack/react-query";
 import { ipc, queryKeys } from "./ipc";
+import { basename, formatFileSize } from "../lib/format";
 import type { NotificationType, ScanError } from "../types";
 
 export interface OperationDeps {
@@ -33,7 +34,7 @@ function notifyScanErrors(
 ): void {
   const MAX_DETAILS = 3;
   for (const error of errors.slice(0, MAX_DETAILS)) {
-    const name = error.filePath.split(/[\\/]/).pop() || error.filePath;
+    const name = basename(error.filePath);
     const reason =
       error.error.length > 160 ? `${error.error.slice(0, 160)}…` : error.error;
     notify(`スキャンエラー: ${name}（${reason}）`, "warning");
@@ -140,7 +141,7 @@ export async function cleanupThumbnailsOp(deps: OperationDeps): Promise<void> {
   try {
     const result = await ipc().cleanupThumbnails();
     notify(
-      `不要な画像を削除しました (${result.removedFiles}件, ${formatSize(result.totalSize)})`,
+      `不要な画像を削除しました (${result.removedFiles}件, ${formatFileSize(result.totalSize)})`,
       "success",
     );
   } catch (e) {
@@ -164,12 +165,4 @@ export async function rescanAllFlow(deps: OperationDeps): Promise<void> {
     console.error("Error rescanning all videos:", e);
     notify(`全動画再スキャンに失敗しました (${messageOf(e as Error)})`, "error");
   }
-}
-
-function formatSize(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 Bytes";
-  const k = 1024;
-  const sizes = ["Bytes", "KB", "MB", "GB"] as const;
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }

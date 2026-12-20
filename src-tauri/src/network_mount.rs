@@ -71,12 +71,18 @@ pub fn parse_mount_output(output: &str) -> Vec<MountEntry> {
 }
 
 /// path が dir 配下（dir 自身を含む）か判定する（文字列ベース）。
-/// dir の末尾セパレータ有無や区切り文字（"/" / "\\"）の違いを正規化してから比較する。
+/// dir の末尾セパレータ有無・区切り文字（"/" / "\\"）・Unicode 正規化形（NFC/NFD）の
+/// 違いを吸収してから比較する。
 pub fn is_path_under_directory(file_path: &str, dir: &str) -> bool {
-    let normalized_dir = dir.trim_end_matches(['/', '\\']);
-    file_path == normalized_dir
-        || file_path.starts_with(&format!("{normalized_dir}/"))
-        || file_path.starts_with(&format!("{normalized_dir}\\\\"))
+    let file_key = crate::path_resolver::path_key(file_path);
+    let normalized_dir =
+        crate::path_resolver::path_key(dir.trim_end_matches(['/', '\\']));
+    if normalized_dir.is_empty() {
+        return false;
+    }
+    file_key == normalized_dir
+        || file_key.starts_with(&format!("{normalized_dir}/"))
+        || file_key.starts_with(&format!("{normalized_dir}\\"))
 }
 
 /// file_path を含むマウントのうち、最も深いマウントポイントのものを返す
@@ -241,6 +247,17 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].mount_point, "/Volumes/my share");
         assert_eq!(entries[1].fs_type, "apfs");
+    }
+
+    #[test]
+    fn path_under_directory_ignores_unicode_normalization() {
+        let dir_nfc = "/Volumes/media/ガ行";
+        let dir_nfd = "/Volumes/media/カ\u{3099}行";
+        let file_nfd = "/Volumes/media/カ\u{3099}行/動画.mp4";
+        let file_nfc = "/Volumes/media/ガ行/動画.mp4";
+        assert!(is_path_under_directory(file_nfd, dir_nfc));
+        assert!(is_path_under_directory(file_nfc, dir_nfd));
+        assert!(!is_path_under_directory("/Volumes/media/other/動画.mp4", dir_nfc));
     }
 
     #[test]

@@ -46,18 +46,27 @@ export function BulkTagModal({ videos, selectedVideos = [] }: BulkTagModalProps)
   const [matrix, setMatrix] = useState<CheckMatrix>(new Map());
   const [initialMatrix, setInitialMatrix] = useState<CheckMatrix>(new Map());
   const [keyword, setKeyword] = useState("");
+  /** ダイアログを開いたセッションで初期化済みか（背景更新による編集内容リセットを防ぐ） */
+  const initializedRef = useRef(false);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(modalRef, ui.bulkTagOpen);
 
-  // 開くたびに対象動画 × 全タグで初期化する
+  // 開くたびに一度だけ対象動画 × 全タグで初期化する。
+  // タグ取得や対象動画の解決を待つ必要があるため、揃うまで初期化しない。
   useEffect(() => {
-    if (!ui.bulkTagOpen) return;
+    if (!ui.bulkTagOpen) {
+      initializedRef.current = false;
+      return;
+    }
+    if (initializedRef.current || !tagsQuery.isSuccess) return;
+    if (targetVideos.length === 0 && videos.length === 0) return;
     const initial = buildInitialMatrix(targetVideos, tags);
     setInitialMatrix(initial);
     setMatrix(new Map([...initial.entries()].map(([tag, row]) => [tag, new Map(row)])));
     setKeyword("");
-  }, [ui.bulkTagOpen, targetVideos, tags]);
+    initializedRef.current = true;
+  }, [ui.bulkTagOpen, tagsQuery.isSuccess, targetVideos, tags, videos.length]);
 
   const applyMutation = useMutation({
     mutationFn: async (changes: Array<{ videoId: number; tagName: string; action: "add" | "remove" }>) => {
@@ -121,17 +130,13 @@ export function BulkTagModal({ videos, selectedVideos = [] }: BulkTagModalProps)
       const next = new Map([...current.entries()].map(([tag, row]) => [tag, new Map(row)]));
       const row = next.get(tagName);
       if (row !== undefined) {
-        for (const video of visibleVideosForColumn()) {
+        for (const video of targetVideos) {
           row.set(video.id, target);
         }
       }
       return next;
     });
   };
-
-  function visibleVideosForColumn(): Video[] {
-    return targetVideos;
-  }
 
   const apply = (): void => {
     const changes: Array<{ videoId: number; tagName: string; action: "add" | "remove" }> = [];

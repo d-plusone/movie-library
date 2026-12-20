@@ -247,11 +247,14 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
 
   const updateEntries = useCallback(
     (updater: (current: ProgressEntry[]) => ProgressEntry[]) => {
-      setEntries((current) => {
-        const next = updater(current);
-        entriesRef.current = next;
-        return next;
-      });
+      // entriesRef を唯一の真実源にして同期的に更新する。
+      // setState の updater 内で ref を書き換えると、IPC イベントと
+      // 定期チェックの更新順序が入れ替わったときに不整合になる。
+      const current = entriesRef.current;
+      const next = updater(current);
+      if (next === current) return;
+      entriesRef.current = next;
+      setEntries(next);
     },
     [],
   );
@@ -287,9 +290,7 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
       }
 
       // 連続イベントで開始判定を誤らないよう、状態と ref を同期的に進める
-      const next = applyEvent(previous, channel, event);
-      entriesRef.current = next;
-      setEntries(next);
+      updateEntries((current) => applyEvent(current, channel, event));
     };
 
     const onScan = (data: ProgressEvent): void =>
@@ -325,7 +326,7 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
       api.offContainerCheckProgress(onContainerCheck);
       api.offContainerConvertProgress(onContainerConvert);
     };
-  }, [notify]);
+  }, [notify, updateEntries]);
 
   // 完了エントリの遅延除去 + スタイル（長時間更新なし）エントリの自動完了
   useEffect(() => {
@@ -360,7 +361,7 @@ export function ProgressProvider({ children }: { children: ReactNode }) {
   const value = useMemo<ProgressContextValue>(
     () => ({
       entries,
-      hasOwners: entries.some((entry) => entry.owner),
+      hasOwners: entries.some((entry) => entry.owner && !entry.completed),
     }),
     [entries],
   );

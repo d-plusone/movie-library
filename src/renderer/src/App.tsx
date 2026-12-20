@@ -7,6 +7,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ipc, queryKeys } from "./api/ipc";
 import { addDirectoriesFlow } from "./api/operations";
 import { filterVideoFacets, sortVideos } from "./lib/filters";
+import { basename } from "./lib/format";
 import { useDebouncedValue } from "./lib/hooks";
 import { FilterProvider, useFilters } from "./state/FilterContext";
 import { NotifyProvider, useNotify } from "./state/NotificationContext";
@@ -42,10 +43,6 @@ function measureVideosPerRow(container: HTMLDivElement): number {
   if (items.length === 0) return 4;
   const itemWidth = items[0]!.offsetWidth + 20; // margin 込み
   return Math.floor(container.clientWidth / itemWidth) || 1;
-}
-
-function basename(path: string): string {
-  return path.split(/[/\\]/).pop() || path;
 }
 
 function Shell() {
@@ -119,13 +116,20 @@ function Shell() {
     () => sortVideos(facets.visible, sort),
     [facets.visible, sort],
   );
-  const selectedVideos = useMemo(
-    () =>
-      ui.selectedVideoOrder
-        .map((videoId) => allVideos.find((video) => video.id === videoId))
-        .filter((video): video is Video => video !== undefined),
-    [allVideos, ui.selectedVideoOrder],
-  );
+
+  // フィルタ変更などで選択位置が表示件数の外に出たら末尾（空なら未選択）へ寄せる
+  useEffect(() => {
+    if (ui.selectedIndex >= visibleVideos.length) {
+      ui.setSelectedIndex(visibleVideos.length > 0 ? visibleVideos.length - 1 : -1);
+    }
+  }, [visibleVideos.length, ui.selectedIndex, ui.setSelectedIndex]);
+  const selectedVideos = useMemo(() => {
+    if (ui.selectedVideoOrder.length === 0) return [];
+    const byId = new Map(allVideos.map((video) => [video.id, video]));
+    return ui.selectedVideoOrder
+      .map((videoId) => byId.get(videoId))
+      .filter((video): video is Video => video !== undefined);
+  }, [allVideos, ui.selectedVideoOrder]);
 
   // ディレクトリ一覧と接続状態をフィルタ状態へ同期。
   // 接続エラー中のディレクトリは選択対象から外れ（復帰時に自動で戻る）、フィルタは非活性になる
@@ -363,12 +367,23 @@ function Shell() {
       const videos = visibleVideos;
       if (videos.length === 0) return;
 
+      // フォーカス中のボタン等の標準操作（Enter/Space）を動画操作より優先する
+      const isInteractiveTarget =
+        target !== null &&
+        (target.tagName === "BUTTON" ||
+          target.tagName === "A" ||
+          target.isContentEditable);
+
       if (e.key === "Enter") {
+        if (isInteractiveTarget) return;
+        e.preventDefault();
         const current = videos[ui.selectedIndex];
         if (current !== undefined) playVideo(current);
         return;
       }
       if (e.key === " ") {
+        if (isInteractiveTarget) return;
+        e.preventDefault();
         const current = videos[ui.selectedIndex];
         if (current !== undefined) ui.openDetails(current.id);
         return;
@@ -387,7 +402,8 @@ function Shell() {
       e.preventDefault();
 
       const total = videos.length;
-      const currentIndex = ui.selectedIndex >= 0 ? ui.selectedIndex : 0;
+      const currentIndex =
+        ui.selectedIndex >= 0 ? Math.min(ui.selectedIndex, total - 1) : 0;
       let nextIndex = currentIndex;
 
       if (view === "grid" && listRef.current !== null) {
@@ -431,24 +447,9 @@ function Shell() {
 
       if (nextIndex === currentIndex) return;
 
+      // 選択項目を描画範囲に含め、見えない場合は画面内へスクロールする
       ui.setSelectedIndex(nextIndex);
       ui.ensureRendered(nextIndex);
-
-      // 選択項目が見える位置へスクロールする
-      const container = listRef.current;
-      if (container !== null) {
-        const items = container.querySelectorAll<HTMLElement>(".video-item");
-        const selectedItem = items[nextIndex];
-        if (selectedItem !== undefined) {
-          const containerRect = container.getBoundingClientRect();
-          const itemRect = selectedItem.getBoundingClientRect();
-          if (itemRect.top < containerRect.top || itemRect.bottom > containerRect.bottom) {
-            const targetTop =
-              selectedItem.offsetTop - container.clientHeight / 2 + selectedItem.offsetHeight / 2;
-            container.scrollTo({ top: targetTop, behavior: "smooth" });
-          }
-        }
-      }
 
       // 詳細パネルが開いている場合は内容も追従させる
       if (ui.detailsVideoId !== null) {

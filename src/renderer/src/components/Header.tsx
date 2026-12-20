@@ -63,7 +63,13 @@ export function Header() {
 
         <div className="header-center">
           <div className="header-actions">
-            <button type="button" id="addDirectoryBtn" className="btn btn-primary" onClick={onAddDirectory}>
+            <button
+              type="button"
+              id="addDirectoryBtn"
+              className="btn btn-primary"
+              disabled={ui.scanLocked}
+              onClick={onAddDirectory}
+            >
               <span className="icon">📁</span>
               <span>フォルダを追加</span>
             </button>

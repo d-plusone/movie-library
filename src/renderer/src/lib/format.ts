@@ -2,6 +2,11 @@
  * 表示フォーマット系ユーティリティ（旧 FormatUtils の React 版）
  */
 
+/** パスから末尾のファイル名・ディレクトリ名を取り出す */
+export function basename(path: string): string {
+  return path.split(/[/\\]/).pop() || path;
+}
+
 /** 秒数を HH:MM:SS 形式へ整形する */
 export function formatDuration(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds || 0));

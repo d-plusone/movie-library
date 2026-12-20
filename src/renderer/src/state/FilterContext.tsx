@@ -217,6 +217,22 @@ export function FilterProvider({ children }: { children: ReactNode }) {
 
   /** 接続エラーで選択から外れたディレクトリ（復帰時に自動で選択へ戻す） */
   const pendingSelectionRef = useRef<Set<string>>(new Set());
+  /** 起動時に保存済みフィルタ状態が存在したか（初回全選択の判定用） */
+  const hadSavedFilterStateRef = useRef<boolean | null>(null);
+  if (hadSavedFilterStateRef.current === null) {
+    hadSavedFilterStateRef.current =
+      readSaveEnabled() && localStorage.getItem(LS_FILTER_STATE) !== null;
+  }
+  /** 前回同期時の登録ディレクトリ（追加されたディレクトリの検出用） */
+  const syncedPathsRef = useRef<Set<string> | null>(null);
+  /**
+   * ディレクトリ同期の実行回数。0 の間は永続化しない
+   * （初回起動時に空の選択状態で保存済みフィルタを上書きしないため）
+   */
+  const [directorySyncVersion, setDirectorySyncVersion] = useState(0);
+  /** syncAvailableDirectories 内で同期的に最新の選択状態を参照するためのミラー */
+  const directoriesRef = useRef<string[]>(filters.directories);
+  directoriesRef.current = filters.directories;
 
   /**
    * ディレクトリ一覧の同期。
@@ -239,56 +255,90 @@ export function FilterProvider({ children }: { children: ReactNode }) {
         a.length === b.length && a.every((item, i) => item === b[i]);
 
       const unavailable = new Set(unavailablePaths);
+      const registered = new Set(paths);
       const selectablePaths = paths.filter((path) => !unavailable.has(path));
+      const selectable = new Set(selectablePaths);
 
-      setFilters((prev) => {
-        if (!readSaveEnabled()) {
-          // 保存無効時は常に全選択（ただし切断中のディレクトリは除く）
-          return sameList(prev.directories, selectablePaths)
-            ? prev
-            : { ...prev, directories: selectablePaths };
-        }
+      // 2 回目以降の同期で新たに登録されたディレクトリは自動で選択する
+      const previousPaths = syncedPathsRef.current;
+      syncedPathsRef.current = registered;
+      const addedPaths =
+        previousPaths === null
+          ? []
+          : paths.filter((path) => !previousPaths.has(path));
 
-        const selectable = new Set(selectablePaths);
-        const pruned = prev.directories.filter((selected) => selectable.has(selected));
-        for (const removed of prev.directories) {
-          if (!selectable.has(removed)) {
-            // 切断で選択から外れたディレクトリは、復帰時に戻せるよう記憶しておく
+      const prevDirectories = directoriesRef.current;
+      const hasSavedState = hadSavedFilterStateRef.current === true;
+      hadSavedFilterStateRef.current = true;
+
+      let nextDirectories: string[];
+      if (!readSaveEnabled()) {
+        // 保存無効時は常に全選択（ただし切断中のディレクトリは除く）
+        nextDirectories = selectablePaths;
+      } else {
+        const pruned = prevDirectories.filter((selected) => selectable.has(selected));
+        for (const removed of prevDirectories) {
+          if (selectable.has(removed)) continue;
+          if (registered.has(removed)) {
+            // 接続エラーで選択から外れたディレクトリは、復帰時に戻せるよう記憶する
             pendingSelectionRef.current.add(removed);
+          } else {
+            pendingSelectionRef.current.delete(removed);
           }
         }
+        // ライブラリから削除されたパスは復元待ちからも除く
+        for (const pending of [...pendingSelectionRef.current]) {
+          if (!registered.has(pending)) pendingSelectionRef.current.delete(pending);
+        }
         const restored: string[] = [];
-        for (const pending of pendingSelectionRef.current) {
+        for (const pending of [...pendingSelectionRef.current]) {
           if (selectable.has(pending) && !pruned.includes(pending)) {
             restored.push(pending);
             pendingSelectionRef.current.delete(pending);
           }
         }
-        const next =
-          restored.length > 0 ? [...pruned, ...restored] : pruned;
-
-        const hasSavedState = localStorage.getItem(LS_FILTER_STATE) !== null;
-        if (!hasSavedState && next.length === 0 && selectablePaths.length > 0) {
-          // 初回起動時のみ全選択
-          return sameList(prev.directories, selectablePaths)
-            ? prev
-            : { ...prev, directories: selectablePaths };
+        // 新規追加分はオンラインなら選択、オフラインなら復帰時に選択されるよう記憶する
+        const added = addedPaths.filter(
+          (path) => selectable.has(path) && !pruned.includes(path) && !restored.includes(path),
+        );
+        for (const path of addedPaths) {
+          if (registered.has(path) && !selectable.has(path)) {
+            pendingSelectionRef.current.add(path);
+          }
         }
-        return sameList(prev.directories, next) ? prev : { ...prev, directories: next };
-      });
+        if (!hasSavedState && prevDirectories.length === 0 && paths.length > 0) {
+          // 初回起動時のみ全選択（オフラインのディレクトリは復帰時に戻す）
+          for (const path of paths) {
+            if (!selectable.has(path)) pendingSelectionRef.current.add(path);
+          }
+          nextDirectories = selectablePaths;
+        } else {
+          nextDirectories = [...pruned, ...restored, ...added];
+        }
+      }
+
+      directoriesRef.current = nextDirectories;
+      // updater は純粋に保つ（StrictMode で 2 回呼ばれても結果が変わらないようにする）
+      setFilters((prev) =>
+        sameList(prev.directories, nextDirectories)
+          ? prev
+          : { ...prev, directories: nextDirectories },
+      );
+      setDirectorySyncVersion((version) => version + 1);
     },
     [],
   );
 
-  // 永続化（保存が有効な場合のみ）
+  // 永続化（保存が有効かつディレクトリ同期完了後のみ）
   useEffect(() => {
-    if (!saveEnabled) return;
+    if (!saveEnabled || directorySyncVersion === 0) return;
     localStorage.setItem(
       LS_FILTER_STATE,
       JSON.stringify({
         rating: filters.rating,
         tags: filters.tags,
-        selectedDirectories: filters.directories,
+        // 接続エラーで一時的に外れている選択も復帰時に戻せるよう保存する
+        selectedDirectories: [...filters.directories, ...pendingSelectionRef.current],
         resolutions: filters.resolutions,
         codecs: filters.codecs,
         tagMatchMode: filters.tagMatchMode,
@@ -298,7 +348,7 @@ export function FilterProvider({ children }: { children: ReactNode }) {
       }),
     );
     localStorage.setItem(LS_SEARCH_QUERY, search);
-  }, [filters, search, saveEnabled]);
+  }, [filters, search, saveEnabled, directorySyncVersion]);
 
   useEffect(() => {
     localStorage.setItem(LS_SAVED_FILTERS, JSON.stringify(savedFilters));
@@ -313,6 +363,11 @@ export function FilterProvider({ children }: { children: ReactNode }) {
       setFilters((prev) => ({ ...prev, directories: toggled(prev.directories, path) })),
     [],
   );
+  const deselectAllDirectories = useCallback(() => {
+    // オフラインで一時的に外れている選択も含めて解除する
+    pendingSelectionRef.current.clear();
+    setFilters((prev) => ({ ...prev, directories: [] }));
+  }, []);
   const toggleResolution = useCallback(
     (label: string) =>
       setFilters((prev) => ({ ...prev, resolutions: toggled(prev.resolutions, label) })),
@@ -323,18 +378,19 @@ export function FilterProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const value = useMemo<FilterContextValue>(() => {
-    const setSaveEnabled = (enabled: boolean): void => {
-      setSaveEnabledState(enabled);
-      localStorage.setItem(LS_SAVE_ENABLED, String(enabled));
-      // 無効化した場合は保存済み状態をクリアする
-      // （次回起動時に初期状態で起動することを保証）
-      if (!enabled) {
-        localStorage.removeItem(LS_FILTER_STATE);
-        localStorage.removeItem(LS_SEARCH_QUERY);
-      }
-    };
+  const setSaveEnabled = useCallback((enabled: boolean): void => {
+    setSaveEnabledState(enabled);
+    localStorage.setItem(LS_SAVE_ENABLED, String(enabled));
+    // 無効化した場合は保存済み状態をクリアする
+    // （次回起動時に初期状態で起動することを保証）
+    if (!enabled) {
+      localStorage.removeItem(LS_FILTER_STATE);
+      localStorage.removeItem(LS_SEARCH_QUERY);
+      hadSavedFilterStateRef.current = false;
+    }
+  }, []);
 
+  const value = useMemo<FilterContextValue>(() => {
     return {
       filters,
       search,
@@ -349,7 +405,7 @@ export function FilterProvider({ children }: { children: ReactNode }) {
       clearTags: () => setFilters((prev) => ({ ...prev, tags: [] })),
       toggleDirectory,
       selectAllDirectories: (paths) => setFilters((prev) => ({ ...prev, directories: paths })),
-      deselectAllDirectories: () => setFilters((prev) => ({ ...prev, directories: [] })),
+      deselectAllDirectories,
       toggleResolution,
       selectAllResolutions: (labels) =>
         setFilters((prev) => ({ ...prev, resolutions: labels })),
@@ -423,8 +479,10 @@ export function FilterProvider({ children }: { children: ReactNode }) {
     sort,
     view,
     saveEnabled,
+    setSaveEnabled,
     toggleTag,
     toggleDirectory,
+    deselectAllDirectories,
     toggleResolution,
     toggleCodec,
     syncAvailableDirectories,

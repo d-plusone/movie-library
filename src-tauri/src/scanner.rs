@@ -177,12 +177,10 @@ where
                 }
             }
             Err(error) => {
-                // パスがディレクトリらしければ failedDirs に記録し、削除判定から除外する。
-                // ループ検出エラーなど broken symlink のファイル系エラーは無視する。
+                // 読み取りエラー後の再 stat は失敗し得るため、is_dir() の結果に依存せず
+                // エラー対象を必ず failed_dirs に記録して配下の動画を削除判定から除外する。
                 if let Some(path) = error.path() {
-                    if path.is_dir() {
-                        failed_dirs.push(path.to_path_buf());
-                    }
+                    failed_dirs.push(path.to_path_buf());
                 }
             }
         }
@@ -880,10 +878,18 @@ pub async fn process_file(
     let preserved_chapter_thumbnails = preserved_thumbnails
         .map(|existing| existing.chapter_thumbnails.clone());
 
+    // 既存タイトル（ユーザーが編集した場合を含む）は再スキャンで上書きしない。
+    // 新規登録時のみファイル名の stem をタイトルとして使う。
+    let title = existing_record
+        .as_ref()
+        .map(|existing| existing.title.clone())
+        .filter(|existing_title| !existing_title.is_empty())
+        .unwrap_or_else(|| stem.clone());
+
     let data = VideoCreateData {
         path: file_path.to_string_lossy().to_string(),
         filename: file_name.clone(),
-        title: Some(stem.clone()),
+        title: Some(title.clone()),
         duration: Some(duration),
         size: Some(stats.len() as i64),
         width: Some(width),
@@ -906,7 +912,7 @@ pub async fn process_file(
         id: video_id,
         path: file_path.to_path_buf(),
         filename: file_name,
-        title: stem,
+        title,
         duration,
         size: stats.len() as i64,
         width,
@@ -958,6 +964,18 @@ mod tests {
         assert_eq!(counts.borrow().last().copied(), Some(1));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_records_inaccessible_directories_without_restat() {
+        let missing = std::env::temp_dir().join(format!(
+            "movie-library-walk-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let (files, failed) = get_all_files_with_progress(&missing, |_| {});
+        assert!(files.is_empty());
+        assert!(failed.contains(&missing));
     }
 
     #[test]

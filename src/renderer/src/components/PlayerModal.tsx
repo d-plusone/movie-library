@@ -32,6 +32,8 @@ export function PlayerModal() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastSavedRef = useRef(0);
+  /** 再生終了時に 0 へリセットした視聴位置を、クリーンアップの保存で上書きしないためのフラグ */
+  const endedRef = useRef(false);
   const [progressText, setProgressText] = useState("");
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -116,6 +118,7 @@ export function PlayerModal() {
     if (!element) return;
 
     lastSavedRef.current = 0;
+    endedRef.current = false;
     fallbackTriggeredRef.current = false;
     setProgressText(formatDuration(0));
     setCurrentTime(0);
@@ -168,11 +171,14 @@ export function PlayerModal() {
     };
 
     const onEnded = (): void => {
-      if (saveWatchEnabled()) {
-        void ipc()
-          .updateVideo(video.id, { watchPosition: 0 })
-          .catch((e: Error) => console.error("Failed to reset watch position:", e));
-      }
+      endedRef.current = true;
+      // 完了済み（watchPosition 0）を書き込んでからキャッシュを更新する
+      const reset = saveWatchEnabled()
+        ? ipc()
+            .updateVideo(video.id, { watchPosition: 0 })
+            .catch((e: Error) => console.error("Failed to reset watch position:", e))
+        : Promise.resolve();
+      void reset.finally(() => invalidateVideos());
       updateProgressText(0, 0);
       setCurrentTime(0);
 
@@ -207,14 +213,15 @@ export function PlayerModal() {
       element.removeEventListener("ended", onEnded);
       element.removeEventListener("error", onError);
       element.removeEventListener("loadedmetadata", onLoadedMetadata);
-      // 最終視聴位置を保存してからソースを解放する
+      // 最終視聴位置を保存してからソースを解放する（再生終了後は 0 リセット済みなので上書きしない）
       const finalPosition = Math.floor(element.currentTime) || 0;
-      if (saveWatchEnabled() && finalPosition > 0) {
+      if (saveWatchEnabled() && !endedRef.current && finalPosition > 0) {
         void ipc()
           .updateVideo(video.id, { watchPosition: finalPosition })
           .catch((e: Error) => console.error("Failed to save final watch position:", e))
           .finally(() => invalidateVideos());
-      } else {
+      } else if (!endedRef.current) {
+        // 終了済みの場合は onEnded 側でキャッシュを更新する
         void invalidateVideos();
       }
       element.pause();
@@ -435,7 +442,7 @@ export function PlayerModal() {
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("keyup", onKeyUp, true);
     };
-  }, [ui.playerVideoId, captureScreenshot, createThumbnailFromFrame, updateProgressText, video]);
+  }, [ui.playerVideoId, captureScreenshot, updateProgressText, video]);
 
   if (ui.playerVideoId === null || !video) {
     return (

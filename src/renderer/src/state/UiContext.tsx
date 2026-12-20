@@ -79,7 +79,7 @@ interface UiContextValue {
   clearVideoSelection: () => void;
   retainVideoSelection: (videoIds: readonly number[]) => void;
 
-  /** 段階描画リストの未描画範囲を描画させる（VideoArea が実装を登録する） */
+  /** リストで指定 index を描画範囲に含め、画面内へスクロールする（VideoArea が実装を登録する） */
   ensureRendered: (index: number) => void;
   registerEnsure: (fn: ((index: number) => void) | null) => void;
 
@@ -202,6 +202,38 @@ export function UiProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const openChapter = useCallback((request: ChapterRequest): void => {
+    setChapterRequest(request);
+  }, []);
+
+  const closeChapter = useCallback((): void => {
+    setChapterRequest(null);
+  }, []);
+
+  const openDetails = useCallback((videoId: number): void => {
+    setDetailsVideoId(videoId);
+  }, []);
+
+  const closeDetails = useCallback((): void => {
+    setDetailsVideoId(null);
+  }, []);
+
+  const openCustomThumb = useCallback((videoId: number): void => {
+    setCustomThumbVideoId(videoId);
+  }, []);
+
+  const closeCustomThumb = useCallback((): void => {
+    setCustomThumbVideoId(null);
+  }, []);
+
+  const openTagEdit = useCallback((name: string): void => {
+    setTagEditName(name);
+  }, []);
+
+  const closeTagEdit = useCallback((): void => {
+    setTagEditName(null);
+  }, []);
+
   const runScanExclusive = useCallback(async (operation: () => Promise<void>) => {
     if (scanLockRef.current) return;
     scanLockRef.current = true;
@@ -230,8 +262,8 @@ export function UiProvider({ children }: { children: ReactNode }) {
 
     return {
       detailsVideoId,
-      openDetails: (videoId) => setDetailsVideoId(videoId),
-      closeDetails: () => setDetailsVideoId(null),
+      openDetails,
+      closeDetails,
 
       playerVideoId,
       openPlayer,
@@ -249,16 +281,16 @@ export function UiProvider({ children }: { children: ReactNode }) {
       setBulkTagOpen,
 
       chapterRequest,
-      openChapter: (request) => setChapterRequest(request),
-      closeChapter: () => setChapterRequest(null),
+      openChapter,
+      closeChapter,
 
       customThumbVideoId,
-      openCustomThumb: (videoId) => setCustomThumbVideoId(videoId),
-      closeCustomThumb: () => setCustomThumbVideoId(null),
+      openCustomThumb,
+      closeCustomThumb,
 
       tagEditName,
-      openTagEdit: (name) => setTagEditName(name),
-      closeTagEdit: () => setTagEditName(null),
+      openTagEdit,
+      closeTagEdit,
 
       containerCheckOpen,
       setContainerCheckOpen,
@@ -293,6 +325,8 @@ export function UiProvider({ children }: { children: ReactNode }) {
     };
   }, [
     detailsVideoId,
+    openDetails,
+    closeDetails,
     playerVideoId,
     playlistVideoIds,
     openPlayer,
@@ -304,8 +338,14 @@ export function UiProvider({ children }: { children: ReactNode }) {
     duplicatesOpen,
     bulkTagOpen,
     chapterRequest,
+    openChapter,
+    closeChapter,
     customThumbVideoId,
+    openCustomThumb,
+    closeCustomThumb,
     tagEditName,
+    openTagEdit,
+    closeTagEdit,
     containerCheckOpen,
     commandPaletteOpen,
     scanPreviewOpen,
